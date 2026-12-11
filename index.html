@@ -18,7 +18,7 @@ video{object-fit:cover;z-index:0}
 #reference{object-fit:contain;pointer-events:none;opacity:.4;z-index:1}
 .pose-layer{pointer-events:none}
 #referencePose{z-index:2}
-#livePose{z-index:3}
+#livePose{z-index:3;pointer-events:auto;cursor:crosshair;touch-action:manipulation}
 .grid{position:absolute;inset:0;z-index:4;pointer-events:none;background:linear-gradient(to right,transparent 33%,#ffffff33 33%,#ffffff33 33.3%,transparent 33.3%,transparent 66%,#ffffff33 66%,#ffffff33 66.3%,transparent 66.3%),linear-gradient(to bottom,transparent 33%,#ffffff33 33%,#ffffff33 33.3%,transparent 33.3%,transparent 66%,#ffffff33 66%,#ffffff33 66.3%,transparent 66.3%)}
 #placeholder{position:absolute;inset:0;z-index:5;display:grid;place-content:center;text-align:center;padding:30px;color:#a6b0b4;pointer-events:none}
 button,.upload,a{font:inherit;border:0;border-radius:12px;padding:13px;background:#293238;color:white;text-align:center;cursor:pointer}
@@ -34,6 +34,12 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 .pose-info{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
 .pose-chip{background:#20272b;border:1px solid #343d42;border-radius:10px;padding:10px;font-size:12px;line-height:1.4;color:#c4d0d2}
 .pose-chip strong{display:block;color:#f4f5f5;font-size:12px;margin-bottom:3px}
+.people-picker{background:#20272b;border:1px solid #3a464b;border-radius:12px;padding:12px;margin:12px 0}
+.people-picker-title{font-size:13px;font-weight:700;margin-bottom:9px}
+.people-buttons{display:flex;flex-wrap:wrap;gap:8px}
+.person-option{padding:9px 12px;font-size:12px;background:#344148;border:1px solid #46545a}
+.person-option.selected{background:#a5edcd;color:#10271d;border-color:#a5edcd;font-weight:700}
+.people-hint{font-size:11px;color:#91a0a5;line-height:1.4;margin:9px 0 0}
 .guide-panel{background:#20272b;border:1px solid #3a464b;border-radius:14px;padding:14px;margin:12px 0}
 .guide-top{display:flex;align-items:center;justify-content:space-between;font-size:14px}
 #matchScore{font-weight:700;color:#a5edcd;font-variant-numeric:tabular-nums}
@@ -59,7 +65,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.4 · Photographer + subject coach</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.5 · Multi-person target selection</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -81,6 +87,11 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
   <div class="pose-chip"><strong>Reference body</strong><span id="referencePoseStatus">Waiting for a photo</span></div>
   <div class="pose-chip"><strong>Live body</strong><span id="livePoseStatus">Waiting for camera</span></div>
 </div>
+<section id="peoplePicker" class="people-picker" hidden>
+  <div class="people-picker-title">选择要指导的人</div>
+  <div id="peopleButtons" class="people-buttons"></div>
+  <p class="people-hint">点击人物按钮，或直接点击取景画面中的人体，选择指导对象。</p>
+</section>
 <section class="guide-panel" aria-live="polite">
   <div class="guide-top"><strong>Composition guide</strong><span id="matchScore">--</span></div>
   <div class="meter"><div id="matchBar"></div></div>
@@ -99,7 +110,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 <p id="status" role="status">Upload a full-body reference photo, then start the camera.</p>
 <img id="preview" hidden alt="Captured photo">
 <a id="save" hidden download="frameguide-photo.jpg">Save photo</a>
-<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. This version separates camera framing advice from subject pose advice. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
+<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. Detects up to four people. Select a target by tapping a person or using the person buttons; guidance applies only to the selected person. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
 </main>
 <script type="module">
 const $=id=>document.getElementById(id);
@@ -108,6 +119,7 @@ let stream=null,facing='environment',refUrl=null,photoUrl=null,busy=false;
 let poseLandmarker=null,poseInitPromise=null,poseMode='IMAGE',poseBusy=false;
 let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
+let livePersons=[],selectedPersonId=null,nextPersonId=1,personTracks=new Map();
 let lastGuideAt=0,smoothedScore=null,smoothedPoseScore=null;
 let voiceEnabled=false,lastSpokenText='',lastSpokenAt=0;
 const status=t=>$('status').textContent=t;
@@ -177,8 +189,8 @@ async function ensurePoseLandmarker(){
         mp.PoseLandmarker.createFromOptions(vision,{
           baseOptions:{modelAssetBuffer,delegate:'CPU'},
           runningMode:'IMAGE',
-          numPoses:1,
-          minPoseDetectionConfidence:0.45,
+          numPoses:4,
+          minPoseDetectionConfidence:0.5,
           minPosePresenceConfidence:0.45,
           minTrackingConfidence:0.45
         }),
@@ -226,6 +238,107 @@ function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
     const p=point(i);if(!p)continue;
     ctx.beginPath();ctx.arc(p.x,p.y,3.2,0,Math.PI*2);ctx.fill();
   }
+}
+function drawPoseCollection(canvas,persons,sourceW,sourceH,fit){
+  const out=clearCanvas(canvas);
+  if(!persons?.length||!sourceW||!sourceH)return;
+  const scale=fit==='cover'?Math.max(out.w/sourceW,out.h/sourceH):Math.min(out.w/sourceW,out.h/sourceH);
+  const offsetX=(out.w-sourceW*scale)/2,offsetY=(out.h-sourceH*scale)/2;
+  const ctx=out.ctx;
+  for(const person of persons){
+    const selected=person.id===selectedPersonId;
+    const color=selected?'#62e6d2':'#91a9c2';
+    const point=i=>{
+      const p=person.landmarks[i];
+      if(!p||((p.visibility??1)<0.35))return null;
+      return {x:offsetX+p.x*sourceW*scale,y:offsetY+p.y*sourceH*scale};
+    };
+    ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle=color;ctx.fillStyle=color;
+    ctx.lineWidth=selected?3.5:2;
+    for(const pair of POSE_CONNECTIONS){
+      const a=point(pair[0]),b=point(pair[1]);
+      if(!a||!b)continue;
+      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    }
+    for(let i=0;i<person.landmarks.length;i++){
+      const p=point(i);if(!p)continue;
+      ctx.beginPath();ctx.arc(p.x,p.y,selected?3.5:2.5,0,Math.PI*2);ctx.fill();
+    }
+    const box=getStageBodyBox(person.landmarks,sourceW,sourceH,fit);
+    if(box){
+      const x=box.cx*out.w-box.width*out.w/2,y=box.cy*out.h-box.height*out.h/2;
+      ctx.strokeStyle=selected?'#a5edcd':'#91a9c2';
+      ctx.lineWidth=selected?2.5:1.2;
+      ctx.setLineDash(selected?[]:[5,4]);
+      ctx.strokeRect(x,y,box.width*out.w,box.height*out.h);
+      ctx.setLineDash([]);
+      if(selected){
+        ctx.fillStyle='#a5edcd';ctx.font='12px system-ui';ctx.fillText('TARGET',x+4,Math.max(14,y-6));
+      }
+    }
+  }
+}
+function personCenter(landmarks){
+  const ids=[11,12,23,24];
+  const points=ids.map(i=>landmarks[i]).filter(p=>p&&(p.visibility??1)>=0.3);
+  if(!points.length)return {x:landmarks[0]?.x??0.5,y:landmarks[0]?.y??0.5};
+  return {x:points.reduce((s,p)=>s+p.x,0)/points.length,y:points.reduce((s,p)=>s+p.y,0)/points.length};
+}
+function updateTrackedPeople(detections,now){
+  const candidates=detections.map(landmarks=>({landmarks,center:personCenter(landmarks)}));
+  const possible=[];
+  for(let i=0;i<candidates.length;i++){
+    for(const [id,track] of personTracks){
+      const distance=Math.hypot(candidates[i].center.x-track.x,candidates[i].center.y-track.y);
+      if(distance<0.22)possible.push({i,id,distance});
+    }
+  }
+  possible.sort((a,b)=>a.distance-b.distance);
+  const usedDetections=new Set(),usedTracks=new Set(),ids=new Array(candidates.length);
+  for(const match of possible){
+    if(usedDetections.has(match.i)||usedTracks.has(match.id))continue;
+    ids[match.i]=match.id;usedDetections.add(match.i);usedTracks.add(match.id);
+  }
+  candidates.forEach((candidate,i)=>{
+    const id=ids[i]??nextPersonId++;
+    ids[i]=id;
+    personTracks.set(id,{x:candidate.center.x,y:candidate.center.y,lastSeen:now});
+  });
+  for(const [id,track] of personTracks){
+    if(now-track.lastSeen>1400)personTracks.delete(id);
+  }
+  livePersons=candidates.map((candidate,i)=>({
+    id:ids[i],landmarks:candidate.landmarks,cx:candidate.center.x,cy:candidate.center.y
+  })).sort((a,b)=>a.cx-b.cx);
+  if(selectedPersonId===null&&livePersons.length){
+    selectedPersonId=livePersons[Math.floor(livePersons.length/2)].id;
+  }
+  liveLandmarks=livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
+  renderPeoplePicker();
+}
+function renderPeoplePicker(){
+  const panel=$('peoplePicker'),buttons=$('peopleButtons');
+  buttons.replaceChildren();
+  if(!livePersons.length){panel.hidden=true;return;}
+  panel.hidden=false;
+  livePersons.forEach((person,index)=>{
+    const button=document.createElement('button');
+    const position=index===0?'左侧':index===livePersons.length-1?'右侧':'中间';
+    button.className='person-option'+(person.id===selectedPersonId?' selected':'');
+    button.textContent='人物 '+(index+1)+' · '+position+(person.id===selectedPersonId?' ✓':'');
+    button.setAttribute('aria-pressed',person.id===selectedPersonId?'true':'false');
+    button.addEventListener('click',()=>selectPerson(person.id));
+    buttons.append(button);
+  });
+}
+function selectPerson(id){
+  selectedPersonId=id;
+  liveLandmarks=livePersons.find(person=>person.id===id)?.landmarks||null;
+  smoothedScore=null;smoothedPoseScore=null;
+  renderPeoplePicker();
+  redrawLive();
+  updateGuide(true);
+  if(liveLandmarks)status('已选择目标人物。构图和姿势指导现在只针对该人物。');
 }
 function getStageBodyBox(landmarks,sourceW,sourceH,fit){
   if(!landmarks||!sourceW||!sourceH)return null;
@@ -310,9 +423,9 @@ function updateGuide(force=false){
     scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('先上传参考照片','等待姿势识别');return;
   }
   if(!stream||!liveLandmarks||!video.videoWidth){
-    message.textContent='让人物进入摄像头画面';
-    detail.textContent='请尽量让人物全身进入取景框，并保持光线充足。';
-    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('让人物进入取景框','等待实时姿势识别');return;
+    message.textContent=livePersons.length?'请选择画面中需要指导的人':'让人物进入摄像头画面';
+    detail.textContent=livePersons.length?'检测到多个人物，请点击人物按钮或直接点击画面选择目标。':'请尽量让人物全身进入取景框，并保持光线充足。';
+    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice(livePersons.length?'选择目标人物':'让人物进入取景框','等待目标人物姿势识别');return;
   }
   const target=getStageBodyBox(referenceLandmarks,referenceSize.width,referenceSize.height,'contain');
   const current=getStageBodyBox(liveLandmarks,video.videoWidth,video.videoHeight,'cover');
@@ -381,8 +494,8 @@ function redrawReference(){
   updateGuide(true);
 }
 function redrawLive(){
-  if(liveLandmarks&&video.videoWidth){
-    drawPose($('livePose'),liveLandmarks,video.videoWidth,video.videoHeight,'cover','#62e6d2');
+  if(livePersons.length&&video.videoWidth){
+    drawPoseCollection($('livePose'),livePersons,video.videoWidth,video.videoHeight,'cover');
   }else clearCanvas($('livePose'));
   updateGuide();
 }
@@ -417,8 +530,9 @@ $('file').addEventListener('change',e=>{
 });
 $('opacity').oninput=e=>{ref.style.opacity=e.target.value/100;$('percent').textContent=e.target.value+'%';};
 function stopPoseLoop(){
-  poseLoopActive=false;liveLandmarks=null;lastLiveDetected=null;smoothedScore=null;smoothedPoseScore=null;
+  poseLoopActive=false;liveLandmarks=null;livePersons=[];selectedPersonId=null;personTracks.clear();lastLiveDetected=null;smoothedScore=null;smoothedPoseScore=null;
   clearCanvas($('livePose'));
+  renderPeoplePicker();
   $('livePoseStatus').textContent='Waiting for camera';
   updateGuide(true);
 }
@@ -435,17 +549,17 @@ function startPoseLoop(){
   const tick=now=>{
     if(!poseLoopActive)return;
     requestAnimationFrame(tick);
-    if(!poseLandmarker||poseBusy||!stream||video.readyState<2||now-lastPoseTime<120||video.currentTime===lastVideoTime)return;
+    if(!poseLandmarker||poseBusy||!stream||video.readyState<2||now-lastPoseTime<200||video.currentTime===lastVideoTime)return;
     lastPoseTime=now;lastVideoTime=video.currentTime;
     try{
       const result=poseLandmarker.detectForVideo(video,now);
-      liveLandmarks=result.landmarks?.[0]||null;
+      updateTrackedPeople(result.landmarks||[],now);
+      liveLandmarks=livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
       redrawLive();
-      const detected=!!liveLandmarks;
-      if(detected!==lastLiveDetected){
-        $('livePoseStatus').textContent=detected?'Person detected':'No person detected';
-        lastLiveDetected=detected;
-      }
+      const detected=livePersons.length>0;
+      const count=livePersons.length;
+      $('livePoseStatus').textContent=count?count+' '+(count===1?'person':'people')+' · target '+(livePersons.findIndex(person=>person.id===selectedPersonId)+1):'No person detected';
+      lastLiveDetected=detected;
     }catch(error){
       $('livePoseStatus').textContent='Detection paused';
       status('Pose detection error: '+error.message);
@@ -481,6 +595,19 @@ async function start(){
   }
 }
 $('start').onclick=start;
+$('livePose').addEventListener('pointerup',event=>{
+  if(!livePersons.length||!video.videoWidth)return;
+  const rect=stage.getBoundingClientRect();
+  const x=(event.clientX-rect.left)/rect.width,y=(event.clientY-rect.top)/rect.height;
+  const hits=livePersons.map(person=>({
+    person,
+    box:getStageBodyBox(person.landmarks,video.videoWidth,video.videoHeight,'cover')
+  })).filter(item=>item.box&&x>=item.box.cx-item.box.width/2&&x<=item.box.cx+item.box.width/2&&y>=item.box.cy-item.box.height/2&&y<=item.box.cy+item.box.height/2);
+  if(hits.length){
+    hits.sort((a,b)=>(a.box.width*a.box.height)-(b.box.width*b.box.height));
+    selectPerson(hits[0].person.id);
+  }
+});
 $('voiceToggle').onclick=()=>{
   voiceEnabled=!voiceEnabled;
   const button=$('voiceToggle');
