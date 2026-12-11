@@ -65,7 +65,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.5 · Multi-person target selection</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.5.2 · Stable target tracking</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -290,16 +290,38 @@ function personCenter(landmarks){
   if(!points.length)return {x:landmarks[0]?.x??0.5,y:landmarks[0]?.y??0.5};
   return {x:points.reduce((s,p)=>s+p.x,0)/points.length,y:points.reduce((s,p)=>s+p.y,0)/points.length};
 }
+function personGeometry(landmarks){
+  const center=personCenter(landmarks);
+  const points=[];
+  for(let i=11;i<=32;i++){
+    const p=landmarks[i];
+    if(p&&(p.visibility??1)>=0.35&&Number.isFinite(p.x)&&Number.isFinite(p.y))points.push(p);
+  }
+  if(points.length<4)return {...center,w:0.12,h:0.3};
+  const xs=points.map(p=>p.x),ys=points.map(p=>p.y);
+  return {...center,w:Math.max(0.04,Math.max(...xs)-Math.min(...xs)),h:Math.max(0.08,Math.max(...ys)-Math.min(...ys))};
+}
 function updateTrackedPeople(detections,now){
-  const candidates=detections.map(landmarks=>({landmarks,center:personCenter(landmarks)}));
+  const candidates=detections.map(landmarks=>({landmarks,geometry:personGeometry(landmarks)}));
   const possible=[];
   for(let i=0;i<candidates.length;i++){
     for(const [id,track] of personTracks){
-      const distance=Math.hypot(candidates[i].center.x-track.x,candidates[i].center.y-track.y);
-      if(distance<0.22)possible.push({i,id,distance});
+      const age=Math.max(0,(now-track.lastSeen)/1000);
+      if(age>3.2)continue;
+      const predictTime=Math.min(age,0.65);
+      const px=track.x+(track.vx||0)*predictTime;
+      const py=track.y+(track.vy||0)*predictTime;
+      const dx=candidates[i].geometry.x-px,dy=candidates[i].geometry.y-py;
+      const distance=Math.hypot(dx,dy);
+      const gate=0.18+Math.min(age,0.8)*0.22;
+      if(distance>gate)continue;
+      const heightChange=Math.abs(Math.log(candidates[i].geometry.h/Math.max(0.04,track.h||candidates[i].geometry.h)));
+      const widthChange=Math.abs(Math.log(candidates[i].geometry.w/Math.max(0.03,track.w||candidates[i].geometry.w)));
+      const cost=distance+heightChange*0.055+widthChange*0.025;
+      possible.push({i,id,cost,distance,age});
     }
   }
-  possible.sort((a,b)=>a.distance-b.distance);
+  possible.sort((a,b)=>a.cost-b.cost);
   const usedDetections=new Set(),usedTracks=new Set(),ids=new Array(candidates.length);
   for(const match of possible){
     if(usedDetections.has(match.i)||usedTracks.has(match.id))continue;
@@ -308,13 +330,27 @@ function updateTrackedPeople(detections,now){
   candidates.forEach((candidate,i)=>{
     const id=ids[i]??nextPersonId++;
     ids[i]=id;
-    personTracks.set(id,{x:candidate.center.x,y:candidate.center.y,lastSeen:now});
+    const g=candidate.geometry,old=personTracks.get(id);
+    if(old){
+      const dt=Math.max(0.05,Math.min(1.0,(now-old.lastSeen)/1000));
+      const vx=Math.max(-1.2,Math.min(1.2,(g.x-old.x)/dt));
+      const vy=Math.max(-1.2,Math.min(1.2,(g.y-old.y)/dt));
+      personTracks.set(id,{
+        x:g.x,y:g.y,w:g.w,h:g.h,
+        vx:(old.vx||0)*0.55+vx*0.45,
+        vy:(old.vy||0)*0.55+vy*0.45,
+        lastSeen:now,lastUpdate:now,landmarks:candidate.landmarks
+      });
+    }else{
+      personTracks.set(id,{x:g.x,y:g.y,w:g.w,h:g.h,vx:0,vy:0,lastSeen:now,lastUpdate:now,landmarks:candidate.landmarks});
+    }
   });
   for(const [id,track] of personTracks){
-    if(now-track.lastSeen>1400)personTracks.delete(id);
+    const keepMs=id===selectedPersonId?6500:2800;
+    if(now-track.lastSeen>keepMs)personTracks.delete(id);
   }
   livePersons=candidates.map((candidate,i)=>({
-    id:ids[i],landmarks:candidate.landmarks,cx:candidate.center.x,cy:candidate.center.y
+    id:ids[i],landmarks:candidate.landmarks,cx:candidate.geometry.x,cy:candidate.geometry.y
   })).sort((a,b)=>a.cx-b.cx);
   if(selectedPersonId===null&&livePersons.length){
     const targetCenter=referenceLandmarks?personCenter(referenceLandmarks).x:0.5;
@@ -350,8 +386,17 @@ function selectReferencePerson(id){
 function renderPeoplePicker(){
   const panel=$('peoplePicker'),buttons=$('peopleButtons');
   buttons.replaceChildren();
-  if(!livePersons.length){panel.hidden=true;return;}
+  const selectedTrack=selectedPersonId!==null?personTracks.get(selectedPersonId):null;
+  if(!livePersons.length&&!selectedTrack){panel.hidden=true;return;}
   panel.hidden=false;
+  if(selectedPersonId!==null&&!livePersons.some(person=>person.id===selectedPersonId)){
+    const lost=document.createElement('button');
+    lost.className='person-option selected';
+    lost.textContent='已选目标 · 正在重新识别…';
+    lost.disabled=true;
+    lost.setAttribute('aria-pressed','true');
+    buttons.append(lost);
+  }
   livePersons.forEach((person,index)=>{
     const button=document.createElement('button');
     const position=index===0?'左侧':index===livePersons.length-1?'右侧':'中间';
@@ -361,6 +406,10 @@ function renderPeoplePicker(){
     button.addEventListener('click',()=>selectPerson(person.id));
     buttons.append(button);
   });
+  const hint=panel.querySelector('.people-hint');
+  if(hint)hint.textContent=livePersons.some(person=>person.id===selectedPersonId)
+    ?'已锁定所选人物。短暂遮挡或漏检时会保留身份并尝试重新识别。'
+    :'目标人物暂时未识别；系统正在寻找原目标，不会自动切换到其他人。';
 }
 function selectPerson(id){
   selectedPersonId=id;
@@ -454,9 +503,10 @@ function updateGuide(force=false){
     scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('先上传参考照片','等待姿势识别');return;
   }
   if(!stream||!liveLandmarks||!video.videoWidth){
-    message.textContent=livePersons.length?'请选择画面中需要指导的人':'让人物进入摄像头画面';
-    detail.textContent=livePersons.length?'检测到多个人物，请点击人物按钮或直接点击画面选择目标。':'请尽量让人物全身进入取景框，并保持光线充足。';
-    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice(livePersons.length?'选择目标人物':'让人物进入取景框','等待目标人物姿势识别');return;
+    const targetLost=selectedPersonId!==null&&!livePersons.some(person=>person.id===selectedPersonId);
+    message.textContent=targetLost?'正在重新寻找已选人物…':livePersons.length?'请选择画面中需要指导的人':'让人物进入摄像头画面';
+    detail.textContent=targetLost?'目标身份已保留。请让原人物重新进入画面；系统不会擅自切换到其他人。':livePersons.length?'检测到多个人物，请点击人物按钮或直接点击画面选择目标。':'请尽量让人物全身进入取景框，并保持光线充足。';
+    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice(targetLost?'保持镜头对准刚才选定的人物':livePersons.length?'选择目标人物':'让人物进入取景框',targetLost?'正在重新识别原目标':'等待目标人物姿势识别');return;
   }
   const target=getStageBodyBox(referenceLandmarks,referenceSize.width,referenceSize.height,'contain');
   const current=getStageBodyBox(liveLandmarks,video.videoWidth,video.videoHeight,'cover');
@@ -605,7 +655,11 @@ function startPoseLoop(){
       redrawLive();
       const detected=livePersons.length>0;
       const count=livePersons.length;
-      $('livePoseStatus').textContent=count?count+' '+(count===1?'person':'people')+' · target '+(livePersons.findIndex(person=>person.id===selectedPersonId)+1):'No person detected';
+      const selectedIndex=livePersons.findIndex(person=>person.id===selectedPersonId);
+      $('livePoseStatus').textContent=selectedIndex>=0
+        ?count+' '+(count===1?'person':'people')+' · target '+(selectedIndex+1)
+        :selectedPersonId!==null?'Target temporarily lost · reacquiring'
+        :count?count+' people detected':'No person detected';
       lastLiveDetected=detected;
     }catch(error){
       $('livePoseStatus').textContent='Detection paused';
