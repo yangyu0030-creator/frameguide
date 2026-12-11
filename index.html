@@ -65,7 +65,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.5.2 · Stable target tracking</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.6 · MoveNet MultiPose</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -115,13 +115,13 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 <p id="status" role="status">Upload a full-body reference photo, then start the camera.</p>
 <img id="preview" hidden alt="Captured photo">
 <a id="save" hidden download="frameguide-photo.jpg">Save photo</a>
-<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. Detects up to four people in both the reference photo and live camera. Select the target in the reference photo first, then select the matching person in the camera view. Guidance applies only to the selected pair. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
+<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. Uses MoveNet MultiPose to detect up to six people in the reference photo and live camera. Select the target in the reference photo first, then select the matching person in the camera view. Guidance applies only to the selected pair. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
 </main>
 <script type="module">
 const $=id=>document.getElementById(id);
 const video=$('camera'),ref=$('reference'),stage=$('stage');
 let stream=null,facing='environment',refUrl=null,photoUrl=null,busy=false;
-let poseLandmarker=null,poseInitPromise=null,poseMode='IMAGE',poseBusy=false;
+let poseDetector=null,poseInitPromise=null,poseBusy=false;
 let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
 let referencePersons=[],selectedReferencePersonId=null;
@@ -144,74 +144,59 @@ function withTimeout(promise,ms,label){
     new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(label+' timed out after '+Math.round(ms/1000)+' seconds')),ms);})
   ]).finally(()=>clearTimeout(timer));
 }
-async function downloadPoseModel(url){
-  const controller=new AbortController();
-  const timer=setTimeout(()=>controller.abort(),90000);
-  try{
-    status('Step 3/4 · Downloading pose model…');
-    const response=await fetch(url,{signal:controller.signal,cache:'force-cache'});
-    if(!response.ok)throw new Error('Model download returned HTTP '+response.status);
-    if(!response.body?.getReader){
-      const buffer=await response.arrayBuffer();
-      return new Uint8Array(buffer);
-    }
-    const reader=response.body.getReader(),chunks=[];
-    let loaded=0;
-    const total=Number(response.headers.get('content-length'))||0;
-    while(true){
-      const {done,value}=await reader.read();
-      if(done)break;
-      chunks.push(value);loaded+=value.byteLength;
-      status(total
-        ? 'Step 3/4 · Downloading pose model… '+Math.round(loaded/total*100)+'%'
-        : 'Step 3/4 · Downloading pose model… '+Math.round(loaded/1024)+' KB');
-    }
-    const bytes=new Uint8Array(loaded);
-    let offset=0;
-    for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
-    return bytes;
-  }catch(error){
-    if(error.name==='AbortError')throw new Error('Pose model download timed out after 90 seconds. Check whether this iPhone network can reach Google Storage.');
-    throw error;
-  }finally{clearTimeout(timer);}
+function loadExternalScript(src,globalName){
+  if(window[globalName])return Promise.resolve(window[globalName]);
+  return new Promise((resolve,reject)=>{
+    const existing=[...document.scripts].find(script=>script.src===src);
+    const script=existing||document.createElement('script');
+    const timer=setTimeout(()=>reject(new Error('Loading '+globalName+' timed out. Check CDN access.')),45000);
+    const done=()=>{
+      clearTimeout(timer);
+      if(window[globalName])resolve(window[globalName]);
+      else reject(new Error(globalName+' loaded but its global API was not found.'));
+    };
+    script.addEventListener('load',done,{once:true});
+    script.addEventListener('error',()=>{clearTimeout(timer);reject(new Error('Could not load '+globalName+' from CDN.'));},{once:true});
+    if(!existing){script.src=src;script.async=true;document.head.appendChild(script);}
+  });
 }
-async function ensurePoseLandmarker(){
-  if(poseLandmarker)return poseLandmarker;
+async function ensurePoseDetector(){
+  if(poseDetector)return poseDetector;
   if(!poseInitPromise){
     poseInitPromise=(async()=>{
-      status('Step 1/4 · Loading MediaPipe JavaScript…');
-      const mp=await withTimeout(
-        import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs'),
-        30000,'MediaPipe JavaScript download'
-      );
-      status('Step 2/4 · Preparing WebAssembly…');
-      const vision=await withTimeout(
-        mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm'),
-        30000,'WebAssembly download'
-      );
-      const modelAssetBuffer=await downloadPoseModel('https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task');
-      status('Step 4/4 · Initializing pose detector on this iPhone…');
-      poseLandmarker=await withTimeout(
-        mp.PoseLandmarker.createFromOptions(vision,{
-          baseOptions:{modelAssetBuffer,delegate:'CPU'},
-          runningMode:'IMAGE',
-          numPoses:4,
-          minPoseDetectionConfidence:0.5,
-          minPosePresenceConfidence:0.45,
-          minTrackingConfidence:0.45
+      status('Step 1/5 · Loading TensorFlow.js…');
+      const tf=await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@4.22.0/dist/tf-core.min.js','tf');
+      status('Step 2/5 · Loading WebGL and CPU backends…');
+      await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter@4.22.0/dist/tf-converter.min.js','tf');
+      await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@4.22.0/dist/tf-backend-webgl.min.js','tf');
+      await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-cpu@4.22.0/dist/tf-backend-cpu.min.js','tf');
+      status('Step 3/5 · Preparing browser inference engine…');
+      try{
+        const webglReady=await tf.setBackend('webgl');
+        if(!webglReady)throw new Error('WebGL backend unavailable');
+      }catch(error){
+        status('WebGL unavailable. Switching to CPU mode…');
+        await tf.setBackend('cpu');
+      }
+      await tf.ready();
+      status('Step 4/5 · Loading MoveNet MultiPose…');
+      const poseDetection=await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.3/dist/pose-detection.min.js','poseDetection');
+      poseDetector=await withTimeout(
+        poseDetection.createDetector(poseDetection.SupportedModels.MoveNet,{
+          modelType:poseDetection.movenet.modelType.MULTIPOSE_LIGHTNING,
+          enableTracking:true,
+          trackerType:poseDetection.TrackerType.BoundingBox,
+          multiPoseMaxDimension:256,
+          enableSmoothing:true,
+          minPoseScore:0.18
         }),
-        60000,'Pose detector initialization'
+        90000,'MoveNet MultiPose initialization'
       );
-      status('Pose detector ready.');
-      return poseLandmarker;
+      status('Step 5/5 · Multi-person detector ready.');
+      return poseDetector;
     })().catch(error=>{poseInitPromise=null;throw error;});
   }
   return poseInitPromise;
-}
-async function setPoseMode(mode){
-  if(!poseLandmarker||poseMode===mode)return;
-  await poseLandmarker.setOptions({runningMode:mode});
-  poseMode=mode;
 }
 function clearCanvas(canvas){
   const ctx=canvas.getContext('2d');
@@ -284,6 +269,28 @@ function drawPoseCollection(canvas,persons,sourceW,sourceH,fit,selectedId,select
     }
   }
 }
+function convertMoveNetPose(pose,sourceW,sourceH){
+  const landmarks=Array(33).fill(null);
+  const indexMap=[0,2,5,7,8,11,12,13,14,15,16,23,24,25,26,27,28];
+  const nameMap={
+    nose:0,left_eye:2,right_eye:5,left_ear:7,right_ear:8,
+    left_shoulder:11,right_shoulder:12,left_elbow:13,right_elbow:14,
+    left_wrist:15,right_wrist:16,left_hip:23,right_hip:24,
+    left_knee:25,right_knee:26,left_ankle:27,right_ankle:28
+  };
+  for(let i=0;i<(pose.keypoints||[]).length;i++){
+    const keypoint=pose.keypoints[i];
+    const target=nameMap[keypoint.name]??indexMap[i];
+    if(target===undefined||!Number.isFinite(keypoint.x)||!Number.isFinite(keypoint.y))continue;
+    landmarks[target]={
+      x:keypoint.x/sourceW,
+      y:keypoint.y/sourceH,
+      z:0,
+      visibility:keypoint.score??0
+    };
+  }
+  return landmarks;
+}
 function personCenter(landmarks){
   const ids=[11,12,23,24];
   const points=ids.map(i=>landmarks[i]).filter(p=>p&&(p.visibility??1)>=0.3);
@@ -301,56 +308,23 @@ function personGeometry(landmarks){
   const xs=points.map(p=>p.x),ys=points.map(p=>p.y);
   return {...center,w:Math.max(0.04,Math.max(...xs)-Math.min(...xs)),h:Math.max(0.08,Math.max(...ys)-Math.min(...ys))};
 }
-function updateTrackedPeople(detections,now){
-  const candidates=detections.map(landmarks=>({landmarks,geometry:personGeometry(landmarks)}));
-  const possible=[];
-  for(let i=0;i<candidates.length;i++){
-    for(const [id,track] of personTracks){
-      const age=Math.max(0,(now-track.lastSeen)/1000);
-      if(age>3.2)continue;
-      const predictTime=Math.min(age,0.65);
-      const px=track.x+(track.vx||0)*predictTime;
-      const py=track.y+(track.vy||0)*predictTime;
-      const dx=candidates[i].geometry.x-px,dy=candidates[i].geometry.y-py;
-      const distance=Math.hypot(dx,dy);
-      const gate=0.18+Math.min(age,0.8)*0.22;
-      if(distance>gate)continue;
-      const heightChange=Math.abs(Math.log(candidates[i].geometry.h/Math.max(0.04,track.h||candidates[i].geometry.h)));
-      const widthChange=Math.abs(Math.log(candidates[i].geometry.w/Math.max(0.03,track.w||candidates[i].geometry.w)));
-      const cost=distance+heightChange*0.055+widthChange*0.025;
-      possible.push({i,id,cost,distance,age});
-    }
+function updateTrackedPeople(poses,now,sourceW,sourceH){
+  const candidates=(poses||[]).map((pose,index)=>{
+    const landmarks=convertMoveNetPose(pose,sourceW,sourceH);
+    const geometry=personGeometry(landmarks);
+    const id=pose.id!==undefined&&pose.id!==null?'movenet-'+pose.id:'movenet-fallback-'+index;
+    return {id,landmarks,geometry};
+  }).filter(candidate=>candidate.landmarks.some((p,i)=>i>=11&&i<=28&&p&&(p.visibility??0)>0.25));
+  for(const candidate of candidates){
+    const g=candidate.geometry;
+    personTracks.set(candidate.id,{x:g.x,y:g.y,w:g.w,h:g.h,lastSeen:now,landmarks:candidate.landmarks});
   }
-  possible.sort((a,b)=>a.cost-b.cost);
-  const usedDetections=new Set(),usedTracks=new Set(),ids=new Array(candidates.length);
-  for(const match of possible){
-    if(usedDetections.has(match.i)||usedTracks.has(match.id))continue;
-    ids[match.i]=match.id;usedDetections.add(match.i);usedTracks.add(match.id);
-  }
-  candidates.forEach((candidate,i)=>{
-    const id=ids[i]??nextPersonId++;
-    ids[i]=id;
-    const g=candidate.geometry,old=personTracks.get(id);
-    if(old){
-      const dt=Math.max(0.05,Math.min(1.0,(now-old.lastSeen)/1000));
-      const vx=Math.max(-1.2,Math.min(1.2,(g.x-old.x)/dt));
-      const vy=Math.max(-1.2,Math.min(1.2,(g.y-old.y)/dt));
-      personTracks.set(id,{
-        x:g.x,y:g.y,w:g.w,h:g.h,
-        vx:(old.vx||0)*0.55+vx*0.45,
-        vy:(old.vy||0)*0.55+vy*0.45,
-        lastSeen:now,lastUpdate:now,landmarks:candidate.landmarks
-      });
-    }else{
-      personTracks.set(id,{x:g.x,y:g.y,w:g.w,h:g.h,vx:0,vy:0,lastSeen:now,lastUpdate:now,landmarks:candidate.landmarks});
-    }
-  });
   for(const [id,track] of personTracks){
     const keepMs=id===selectedPersonId?6500:2800;
     if(now-track.lastSeen>keepMs)personTracks.delete(id);
   }
-  livePersons=candidates.map((candidate,i)=>({
-    id:ids[i],landmarks:candidate.landmarks,cx:candidate.geometry.x,cy:candidate.geometry.y
+  livePersons=candidates.map(candidate=>({
+    id:candidate.id,landmarks:candidate.landmarks,cx:candidate.geometry.x,cy:candidate.geometry.y
   })).sort((a,b)=>a.cx-b.cx);
   if(selectedPersonId===null&&livePersons.length){
     const targetCenter=referenceLandmarks?personCenter(referenceLandmarks).x:0.5;
@@ -595,13 +569,14 @@ $('file').addEventListener('change',e=>{
     status('Reference loaded. Analysing the person in the photo…');
     poseBusy=true;
     try{
-      const detector=await ensurePoseLandmarker();
-      await setPoseMode('IMAGE');
-      const result=detector.detect(test);
-      const detectedReference=result.landmarks||[];
-      referencePersons=detectedReference.map((landmarks,index)=>({
-        id:'reference-'+(index+1),landmarks,center:personCenter(landmarks)
-      })).sort((a,b)=>a.center.x-b.center.x).map((person,index)=>({...person,id:'reference-'+(index+1)}));
+      const detector=await ensurePoseDetector();
+      const detectedReference=await detector.estimatePoses(test);
+      referencePersons=detectedReference.map((pose,index)=>{
+        const landmarks=convertMoveNetPose(pose,test.naturalWidth,test.naturalHeight);
+        return {id:'reference-'+(index+1),landmarks,center:personCenter(landmarks)};
+      }).filter(person=>person.landmarks.some((p,i)=>i>=11&&i<=28&&p&&(p.visibility??0)>0.25))
+        .sort((a,b)=>a.center.x-b.center.x)
+        .map((person,index)=>({...person,id:'reference-'+(index+1)}));
       selectedReferencePersonId=referencePersons[0]?.id||null;
       referenceLandmarks=referencePersons.find(person=>person.id===selectedReferencePersonId)?.landmarks||null;
       redrawReference();
@@ -617,7 +592,6 @@ $('file').addEventListener('change',e=>{
       $('referencePoseStatus').textContent='Detector unavailable';
       status('Photo loaded. Pose detector could not load: '+error.message);
     }finally{
-      if(stream&&poseLandmarker){try{await setPoseMode('VIDEO');}catch(error){status('Could not resume live pose detection: '+error.message);}}
       poseBusy=false;
     }
   };
@@ -646,11 +620,11 @@ function startPoseLoop(){
   const tick=now=>{
     if(!poseLoopActive)return;
     requestAnimationFrame(tick);
-    if(!poseLandmarker||poseBusy||!stream||video.readyState<2||now-lastPoseTime<200||video.currentTime===lastVideoTime)return;
-    lastPoseTime=now;lastVideoTime=video.currentTime;
+    if(!poseDetector||poseBusy||!stream||video.readyState<2||now-lastPoseTime<180||video.currentTime===lastVideoTime)return;
+    lastPoseTime=now;lastVideoTime=video.currentTime;poseBusy=true;
     try{
-      const result=poseLandmarker.detectForVideo(video,now);
-      updateTrackedPeople(result.landmarks||[],now);
+      const poses=await poseDetector.estimatePoses(video);
+      updateTrackedPeople(poses,now,video.videoWidth,video.videoHeight);
       liveLandmarks=livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
       redrawLive();
       const detected=livePersons.length>0;
@@ -664,6 +638,8 @@ function startPoseLoop(){
     }catch(error){
       $('livePoseStatus').textContent='Detection paused';
       status('Pose detection error: '+error.message);
+    }finally{
+      poseBusy=false;
     }
   };
   requestAnimationFrame(tick);
@@ -680,8 +656,7 @@ async function start(){
     $('livePoseStatus').textContent='Loading detector…';
     status('Camera ready. Loading the on-device pose detector…');
     try{
-      await ensurePoseLandmarker();
-      await setPoseMode('VIDEO');
+      await ensurePoseDetector();
       startPoseLoop();
       $('livePoseStatus').textContent='Looking for a person…';
       status('Camera ready. Stand back so your full body is visible.');
