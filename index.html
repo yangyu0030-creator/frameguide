@@ -68,7 +68,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.6.3 · Minimal pose overlays</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.6.4 · Faster target reacquisition</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -133,6 +133,7 @@ let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
 let referencePersons=[],selectedReferencePersonId=null;
 let livePersons=[],selectedPersonId=null,nextPersonId=1,personTracks=new Map();
+let selectedTargetAnchor=null;
 let overlayMode='selected';
 let lastGuideAt=0,smoothedScore=null,smoothedPoseScore=null;
 let voiceEnabled=false,lastSpokenText='',lastSpokenAt=0;
@@ -333,6 +334,66 @@ function personGeometry(landmarks){
   const xs=points.map(p=>p.x),ys=points.map(p=>p.y);
   return {...center,w:Math.max(0.04,Math.max(...xs)-Math.min(...xs)),h:Math.max(0.08,Math.max(...ys)-Math.min(...ys))};
 }
+function poseShapeDistance(anchorLandmarks,candidateLandmarks,anchorGeometry,candidateGeometry){
+  const joints=[11,12,13,14,15,16,23,24,25,26,27,28];
+  let total=0,count=0;
+  for(const index of joints){
+    const a=anchorLandmarks?.[index],b=candidateLandmarks?.[index];
+    if(!a||!b||(a.visibility??0)<0.35||(b.visibility??0)<0.35)continue;
+    const ax=(a.x-anchorGeometry.x)/Math.max(0.05,anchorGeometry.w);
+    const ay=(a.y-anchorGeometry.y)/Math.max(0.08,anchorGeometry.h);
+    const bx=(b.x-candidateGeometry.x)/Math.max(0.05,candidateGeometry.w);
+    const by=(b.y-candidateGeometry.y)/Math.max(0.08,candidateGeometry.h);
+    total+=Math.hypot(ax-bx,ay-by);
+    count++;
+  }
+  return count>=4?total/count:0.35;
+}
+function saveSelectedTargetAnchor(person,now){
+  if(!person)return;
+  const g=person.geometry||personGeometry(person.landmarks);
+  const previous=selectedTargetAnchor;
+  let vx=previous?.vx||0,vy=previous?.vy||0;
+  if(previous&&now>previous.lastSeen){
+    const dt=Math.max(0.05,Math.min(0.8,(now-previous.lastSeen)/1000));
+    vx=Math.max(-0.9,Math.min(0.9,(g.x-previous.x)/dt));
+    vy=Math.max(-0.9,Math.min(0.9,(g.y-previous.y)/dt));
+    vx=previous.vx*0.65+vx*0.35;
+    vy=previous.vy*0.65+vy*0.35;
+  }
+  selectedTargetAnchor={
+    x:g.x,y:g.y,w:g.w,h:g.h,vx,vy,
+    landmarks:person.landmarks,lastSeen:now
+  };
+}
+function tryReacquireSelectedTarget(candidates,now){
+  const anchor=selectedTargetAnchor;
+  if(!anchor||!candidates.length)return null;
+  const age=Math.max(0,(now-anchor.lastSeen)/1000);
+  if(age>4.5)return null;
+  const predictTime=Math.min(age,0.55);
+  const predictedX=anchor.x+anchor.vx*predictTime;
+  const predictedY=anchor.y+anchor.vy*predictTime;
+  const gate=Math.min(0.38,0.15+age*0.16);
+  const ranked=candidates.map(candidate=>{
+    const g=candidate.geometry;
+    const distance=Math.hypot(g.x-predictedX,g.y-predictedY);
+    const heightRatio=g.h/Math.max(0.08,anchor.h);
+    const widthRatio=g.w/Math.max(0.05,anchor.w);
+    const sizePenalty=Math.abs(Math.log(heightRatio))+0.45*Math.abs(Math.log(widthRatio));
+    const shapePenalty=poseShapeDistance(anchor.landmarks,candidate.landmarks,anchor,candidate.geometry);
+    const cost=0.52*(distance/gate)+0.16*sizePenalty+0.32*shapePenalty;
+    return {...candidate,distance,cost,shapePenalty,heightRatio,widthRatio};
+  }).filter(item=>
+    item.distance<=gate&&
+    item.heightRatio>=0.48&&item.heightRatio<=2.05&&
+    item.widthRatio>=0.38&&item.widthRatio<=2.5&&
+    item.shapePenalty<0.78&&item.cost<0.78
+  ).sort((a,b)=>a.cost-b.cost);
+  if(!ranked.length)return null;
+  if(ranked.length>1&&ranked[1].cost-ranked[0].cost<0.11)return null;
+  return ranked[0];
+}
 function updateTrackedPeople(poses,now,sourceW,sourceH){
   const candidates=(poses||[]).map((pose,index)=>{
     const landmarks=convertMoveNetPose(pose,sourceW,sourceH);
@@ -344,8 +405,20 @@ function updateTrackedPeople(poses,now,sourceW,sourceH){
     const g=candidate.geometry;
     personTracks.set(candidate.id,{x:g.x,y:g.y,w:g.w,h:g.h,lastSeen:now,landmarks:candidate.landmarks});
   }
+  if(selectedPersonId!==null){
+    const current=candidates.find(candidate=>candidate.id===selectedPersonId);
+    if(current){
+      saveSelectedTargetAnchor(current,now);
+    }else{
+      const recovered=tryReacquireSelectedTarget(candidates,now);
+      if(recovered){
+        selectedPersonId=recovered.id;
+        saveSelectedTargetAnchor(recovered,now);
+      }
+    }
+  }
   for(const [id,track] of personTracks){
-    const keepMs=id===selectedPersonId?6500:2800;
+    const keepMs=id===selectedPersonId?2200:1800;
     if(now-track.lastSeen>keepMs)personTracks.delete(id);
   }
   livePersons=candidates.map(candidate=>({
@@ -353,7 +426,10 @@ function updateTrackedPeople(poses,now,sourceW,sourceH){
   })).sort((a,b)=>a.cx-b.cx);
   if(selectedPersonId===null&&livePersons.length){
     const targetCenter=referenceLandmarks?personCenter(referenceLandmarks).x:0.5;
-    selectedPersonId=livePersons.reduce((best,person)=>Math.abs(person.cx-targetCenter)<Math.abs(best.cx-targetCenter)?person:best,livePersons[0]).id;
+    const selected=livePersons.reduce((best,person)=>Math.abs(person.cx-targetCenter)<Math.abs(best.cx-targetCenter)?person:best,livePersons[0]);
+    selectedPersonId=selected.id;
+    const candidate=candidates.find(item=>item.id===selected.id);
+    saveSelectedTargetAnchor(candidate,now);
   }
   liveLandmarks=livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
   renderPeoplePicker();
@@ -385,7 +461,7 @@ function selectReferencePerson(id){
 function renderPeoplePicker(){
   const panel=$('peoplePicker'),buttons=$('peopleButtons');
   buttons.replaceChildren();
-  const selectedTrack=selectedPersonId!==null?personTracks.get(selectedPersonId):null;
+  const selectedTrack=selectedPersonId!==null?(personTracks.get(selectedPersonId)||selectedTargetAnchor):null;
   if(!livePersons.length&&!selectedTrack){panel.hidden=true;return;}
   panel.hidden=false;
   if(selectedPersonId!==null&&!livePersons.some(person=>person.id===selectedPersonId)){
@@ -412,7 +488,12 @@ function renderPeoplePicker(){
 }
 function selectPerson(id){
   selectedPersonId=id;
-  liveLandmarks=livePersons.find(person=>person.id===id)?.landmarks||null;
+  const selected=livePersons.find(person=>person.id===id);
+  liveLandmarks=selected?.landmarks||null;
+  if(selected)saveSelectedTargetAnchor({
+    landmarks:selected.landmarks,
+    geometry:personGeometry(selected.landmarks)
+  },performance.now());
   smoothedScore=null;smoothedPoseScore=null;
   renderPeoplePicker();
   redrawLive();
@@ -639,7 +720,7 @@ $('overlayToggle').onclick=()=>{
 };
 updateOverlayButton();
 function stopPoseLoop(){
-  poseLoopActive=false;liveLandmarks=null;livePersons=[];selectedPersonId=null;personTracks.clear();lastLiveDetected=null;smoothedScore=null;smoothedPoseScore=null;
+  poseLoopActive=false;liveLandmarks=null;livePersons=[];selectedPersonId=null;personTracks.clear();selectedTargetAnchor=null;lastLiveDetected=null;smoothedScore=null;smoothedPoseScore=null;
   clearCanvas($('livePose'));
   renderPeoplePicker();
   renderReferencePeoplePicker();
