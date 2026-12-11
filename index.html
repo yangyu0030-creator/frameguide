@@ -68,7 +68,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.6.4 · Faster target reacquisition</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.6.5 · Geometry-based target verification</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -134,6 +134,7 @@ let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetect
 let referencePersons=[],selectedReferencePersonId=null;
 let livePersons=[],selectedPersonId=null,nextPersonId=1,personTracks=new Map();
 let selectedTargetAnchor=null;
+const LOST_TARGET_ID='__frameguide_target_lost__';
 let overlayMode='selected';
 let lastGuideAt=0,smoothedScore=null,smoothedPoseScore=null;
 let voiceEnabled=false,lastSpokenText='',lastSpokenAt=0;
@@ -334,36 +335,68 @@ function personGeometry(landmarks){
   const xs=points.map(p=>p.x),ys=points.map(p=>p.y);
   return {...center,w:Math.max(0.04,Math.max(...xs)-Math.min(...xs)),h:Math.max(0.08,Math.max(...ys)-Math.min(...ys))};
 }
-function poseShapeDistance(anchorLandmarks,candidateLandmarks,anchorGeometry,candidateGeometry){
-  const joints=[11,12,13,14,15,16,23,24,25,26,27,28];
-  let total=0,count=0;
-  for(const index of joints){
-    const a=anchorLandmarks?.[index],b=candidateLandmarks?.[index];
-    if(!a||!b||(a.visibility??0)<0.35||(b.visibility??0)<0.35)continue;
-    const ax=(a.x-anchorGeometry.x)/Math.max(0.05,anchorGeometry.w);
-    const ay=(a.y-anchorGeometry.y)/Math.max(0.08,anchorGeometry.h);
-    const bx=(b.x-candidateGeometry.x)/Math.max(0.05,candidateGeometry.w);
-    const by=(b.y-candidateGeometry.y)/Math.max(0.08,candidateGeometry.h);
-    total+=Math.hypot(ax-bx,ay-by);
-    count++;
-  }
-  return count>=4?total/count:0.35;
+function bodySignature(landmarks,geometry){
+  const point=index=>{
+    const p=landmarks?.[index];
+    return p&&(p.visibility??0)>=0.35&&Number.isFinite(p.x)&&Number.isFinite(p.y)?p:null;
+  };
+  const distance=(a,b)=>a&&b?Math.hypot(a.x-b.x,a.y-b.y):null;
+  const leftShoulder=point(11),rightShoulder=point(12);
+  const leftHip=point(23),rightHip=point(24);
+  const shoulderWidth=distance(leftShoulder,rightShoulder);
+  const hipWidth=distance(leftHip,rightHip);
+  const shoulderMid=leftShoulder&&rightShoulder?{
+    x:(leftShoulder.x+rightShoulder.x)/2,
+    y:(leftShoulder.y+rightShoulder.y)/2
+  }:null;
+  const hipMid=leftHip&&rightHip?{
+    x:(leftHip.x+rightHip.x)/2,
+    y:(leftHip.y+rightHip.y)/2
+  }:null;
+  const torsoLength=distance(shoulderMid,hipMid);
+  const scale=shoulderWidth&&shoulderWidth>0.015?shoulderWidth:null;
+  return {
+    hipShoulder:scale&&hipWidth?hipWidth/scale:null,
+    torsoShoulder:scale&&torsoLength?torsoLength/scale:null,
+    aspect:geometry.w/Math.max(0.08,geometry.h)
+  };
 }
-function saveSelectedTargetAnchor(person,now){
+function bodySignatureDistance(a,b){
+  if(!a||!b)return 0.42;
+  const metrics=[
+    ['hipShoulder',0.35],
+    ['torsoShoulder',0.5],
+    ['aspect',0.15]
+  ];
+  let total=0,weight=0;
+  for(const [key,importance] of metrics){
+    const av=a[key],bv=b[key];
+    if(!Number.isFinite(av)||!Number.isFinite(bv)||av<=0||bv<=0)continue;
+    total+=Math.min(1.5,Math.abs(Math.log(av/bv)))*importance;
+    weight+=importance;
+  }
+  return weight?Math.min(1,total/weight/0.55):0.42;
+}
+function saveSelectedTargetAnchor(person,now,reset=false){
   if(!person)return;
   const g=person.geometry||personGeometry(person.landmarks);
-  const previous=selectedTargetAnchor;
-  let vx=previous?.vx||0,vy=previous?.vy||0;
+  const previous=reset?null:selectedTargetAnchor;
+  let vx=0,vy=0;
   if(previous&&now>previous.lastSeen){
-    const dt=Math.max(0.05,Math.min(0.8,(now-previous.lastSeen)/1000));
-    vx=Math.max(-0.9,Math.min(0.9,(g.x-previous.x)/dt));
-    vy=Math.max(-0.9,Math.min(0.9,(g.y-previous.y)/dt));
-    vx=previous.vx*0.65+vx*0.35;
-    vy=previous.vy*0.65+vy*0.35;
+    const elapsed=(now-previous.lastSeen)/1000;
+    if(elapsed>0&&elapsed<=0.8){
+      const rawX=(g.x-previous.x)/elapsed;
+      const rawY=(g.y-previous.y)/elapsed;
+      vx=previous.vx*0.65+Math.max(-1.2,Math.min(1.2,rawX))*0.35;
+      vy=previous.vy*0.65+Math.max(-1.2,Math.min(1.2,rawY))*0.35;
+    }
   }
   selectedTargetAnchor={
     x:g.x,y:g.y,w:g.w,h:g.h,vx,vy,
-    landmarks:person.landmarks,lastSeen:now
+    signature:bodySignature(person.landmarks,g),
+    landmarks:person.landmarks,
+    trackId:person.id??null,
+    lastSeen:now
   };
 }
 function tryReacquireSelectedTarget(candidates,now){
@@ -371,27 +404,32 @@ function tryReacquireSelectedTarget(candidates,now){
   if(!anchor||!candidates.length)return null;
   const age=Math.max(0,(now-anchor.lastSeen)/1000);
   if(age>4.5)return null;
-  const predictTime=Math.min(age,0.55);
-  const predictedX=anchor.x+anchor.vx*predictTime;
-  const predictedY=anchor.y+anchor.vy*predictTime;
-  const gate=Math.min(0.38,0.15+age*0.16);
+  const predictedTime=Math.min(age,0.65);
+  const predictedX=anchor.x+anchor.vx*predictedTime;
+  const predictedY=anchor.y+anchor.vy*predictedTime;
+  const speed=Math.hypot(anchor.vx,anchor.vy);
+  const gate=Math.min(0.52,0.15+age*0.2+Math.min(0.1,speed*age*0.15));
   const ranked=candidates.map(candidate=>{
     const g=candidate.geometry;
     const distance=Math.hypot(g.x-predictedX,g.y-predictedY);
     const heightRatio=g.h/Math.max(0.08,anchor.h);
     const widthRatio=g.w/Math.max(0.05,anchor.w);
-    const sizePenalty=Math.abs(Math.log(heightRatio))+0.45*Math.abs(Math.log(widthRatio));
-    const shapePenalty=poseShapeDistance(anchor.landmarks,candidate.landmarks,anchor,candidate.geometry);
-    const cost=0.52*(distance/gate)+0.16*sizePenalty+0.32*shapePenalty;
-    return {...candidate,distance,cost,shapePenalty,heightRatio,widthRatio};
+    const sizePenalty=Math.min(1,
+      (0.7*Math.abs(Math.log(heightRatio))+0.3*Math.abs(Math.log(widthRatio)))/1.2
+    );
+    const signature=bodySignature(candidate.landmarks,g);
+    const signaturePenalty=bodySignatureDistance(anchor.signature,signature);
+    const idHint=candidate.id===anchor.trackId?0.04:0;
+    const cost=0.5*(distance/gate)+0.17*sizePenalty+0.33*signaturePenalty-idHint;
+    return {...candidate,distance,cost,signaturePenalty,heightRatio,widthRatio};
   }).filter(item=>
-    item.distance<=gate&&
-    item.heightRatio>=0.48&&item.heightRatio<=2.05&&
-    item.widthRatio>=0.38&&item.widthRatio<=2.5&&
-    item.shapePenalty<0.78&&item.cost<0.78
+    item.distance<=gate*1.25&&
+    item.heightRatio>=0.42&&item.heightRatio<=2.3&&
+    item.widthRatio>=0.35&&item.widthRatio<=2.7&&
+    item.signaturePenalty<0.9&&item.cost<0.92
   ).sort((a,b)=>a.cost-b.cost);
   if(!ranked.length)return null;
-  if(ranked.length>1&&ranked[1].cost-ranked[0].cost<0.11)return null;
+  if(ranked.length>1&&ranked[1].cost-ranked[0].cost<0.09)return null;
   return ranked[0];
 }
 function updateTrackedPeople(poses,now,sourceW,sourceH){
@@ -405,16 +443,14 @@ function updateTrackedPeople(poses,now,sourceW,sourceH){
     const g=candidate.geometry;
     personTracks.set(candidate.id,{x:g.x,y:g.y,w:g.w,h:g.h,lastSeen:now,landmarks:candidate.landmarks});
   }
-  if(selectedPersonId!==null){
-    const current=candidates.find(candidate=>candidate.id===selectedPersonId);
-    if(current){
-      saveSelectedTargetAnchor(current,now);
+  let matchedTarget=null;
+  if(selectedPersonId!==null||selectedTargetAnchor){
+    matchedTarget=tryReacquireSelectedTarget(candidates,now);
+    if(matchedTarget){
+      selectedPersonId=matchedTarget.id;
+      saveSelectedTargetAnchor(matchedTarget,now);
     }else{
-      const recovered=tryReacquireSelectedTarget(candidates,now);
-      if(recovered){
-        selectedPersonId=recovered.id;
-        saveSelectedTargetAnchor(recovered,now);
-      }
+      selectedPersonId=LOST_TARGET_ID;
     }
   }
   for(const [id,track] of personTracks){
@@ -428,10 +464,10 @@ function updateTrackedPeople(poses,now,sourceW,sourceH){
     const targetCenter=referenceLandmarks?personCenter(referenceLandmarks).x:0.5;
     const selected=livePersons.reduce((best,person)=>Math.abs(person.cx-targetCenter)<Math.abs(best.cx-targetCenter)?person:best,livePersons[0]);
     selectedPersonId=selected.id;
-    const candidate=candidates.find(item=>item.id===selected.id);
-    saveSelectedTargetAnchor(candidate,now);
+    matchedTarget=candidates.find(item=>item.id===selected.id)||null;
+    saveSelectedTargetAnchor(matchedTarget,now,true);
   }
-  liveLandmarks=livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
+  liveLandmarks=matchedTarget?.landmarks||livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
   renderPeoplePicker();
 }
 function renderReferencePeoplePicker(){
@@ -491,9 +527,10 @@ function selectPerson(id){
   const selected=livePersons.find(person=>person.id===id);
   liveLandmarks=selected?.landmarks||null;
   if(selected)saveSelectedTargetAnchor({
+    id:selected.id,
     landmarks:selected.landmarks,
     geometry:personGeometry(selected.landmarks)
-  },performance.now());
+  },performance.now(),true);
   smoothedScore=null;smoothedPoseScore=null;
   renderPeoplePicker();
   redrawLive();
