@@ -65,7 +65,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.6 · MoveNet MultiPose</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.6.1 · Multi-person engine fix</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -144,21 +144,34 @@ function withTimeout(promise,ms,label){
     new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(label+' timed out after '+Math.round(ms/1000)+' seconds')),ms);})
   ]).finally(()=>clearTimeout(timer));
 }
+const loadedExternalScripts=new Map();
 function loadExternalScript(src,globalName){
-  if(window[globalName])return Promise.resolve(window[globalName]);
-  return new Promise((resolve,reject)=>{
+  if(loadedExternalScripts.has(src))return loadedExternalScripts.get(src);
+  const promise=new Promise((resolve,reject)=>{
     const existing=[...document.scripts].find(script=>script.src===src);
     const script=existing||document.createElement('script');
-    const timer=setTimeout(()=>reject(new Error('Loading '+globalName+' timed out. Check CDN access.')),45000);
+    let settled=false;
+    const timer=setTimeout(()=>{
+      if(settled)return;settled=true;
+      reject(new Error('Loading '+globalName+' timed out. Check CDN access.'));
+    },45000);
     const done=()=>{
-      clearTimeout(timer);
+      if(settled)return;settled=true;clearTimeout(timer);
       if(window[globalName])resolve(window[globalName]);
       else reject(new Error(globalName+' loaded but its global API was not found.'));
     };
+    const failed=()=>{
+      if(settled)return;settled=true;clearTimeout(timer);
+      reject(new Error('Could not load '+globalName+' from CDN.'));
+    };
     script.addEventListener('load',done,{once:true});
-    script.addEventListener('error',()=>{clearTimeout(timer);reject(new Error('Could not load '+globalName+' from CDN.'));},{once:true});
+    script.addEventListener('error',failed,{once:true});
     if(!existing){script.src=src;script.async=true;document.head.appendChild(script);}
+    else if(script.dataset.frameguideLoaded==='true')done();
   });
+  loadedExternalScripts.set(src,promise);
+  promise.catch(()=>loadedExternalScripts.delete(src));
+  return promise;
 }
 async function ensurePoseDetector(){
   if(poseDetector)return poseDetector;
@@ -166,7 +179,7 @@ async function ensurePoseDetector(){
     poseInitPromise=(async()=>{
       status('Step 1/5 · Loading TensorFlow.js…');
       const tf=await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core@4.22.0/dist/tf-core.min.js','tf');
-      status('Step 2/5 · Loading WebGL and CPU backends…');
+      status('Step 2/5 · Loading TensorFlow converter and backends…');
       await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter@4.22.0/dist/tf-converter.min.js','tf');
       await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@4.22.0/dist/tf-backend-webgl.min.js','tf');
       await loadExternalScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-cpu@4.22.0/dist/tf-backend-cpu.min.js','tf');
@@ -186,13 +199,13 @@ async function ensurePoseDetector(){
           modelType:poseDetection.movenet.modelType.MULTIPOSE_LIGHTNING,
           enableTracking:true,
           trackerType:poseDetection.TrackerType.BoundingBox,
-          multiPoseMaxDimension:256,
+          multiPoseMaxDimension:320,
           enableSmoothing:true,
-          minPoseScore:0.18
+          minPoseScore:0.12
         }),
         90000,'MoveNet MultiPose initialization'
       );
-      status('Step 5/5 · Multi-person detector ready.');
+      status('Step 5/5 · MoveNet MultiPose ready · '+tf.getBackend()+' backend.');
       return poseDetector;
     })().catch(error=>{poseInitPromise=null;throw error;});
   }
