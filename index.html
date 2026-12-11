@@ -65,7 +65,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.6.1 · Multi-person engine fix</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.6.2 · Camera and upload fix</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -630,7 +630,7 @@ function stop(){
 function startPoseLoop(){
   if(poseLoopActive)return;
   poseLoopActive=true;lastPoseTime=0;lastVideoTime=-1;
-  const tick=now=>{
+  const tick=async now=>{
     if(!poseLoopActive)return;
     requestAnimationFrame(tick);
     if(!poseDetector||poseBusy||!stream||video.readyState<2||now-lastPoseTime<180||video.currentTime===lastVideoTime)return;
