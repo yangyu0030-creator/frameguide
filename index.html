@@ -1,12 +1,273 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>FrameGuide</title><style>
-*{box-sizing:border-box}body{margin:0;background:#101315;color:#f4f5f5;font:16px system-ui,sans-serif}main{max-width:520px;margin:auto;padding:20px 16px 32px}header{display:flex;align-items:center;justify-content:space-between}h1{font-size:24px;letter-spacing:-1px;margin:0}small{color:#a6b0b4}.stage{position:relative;aspect-ratio:3/4;background:#20272b;border-radius:20px;overflow:hidden;margin:18px 0 12px;border:1px solid #343d42}video,#reference{position:absolute;width:100%;height:100%;object-fit:cover;inset:0}#reference{object-fit:contain;pointer-events:none;opacity:.4}#reference:not([src]){display:none}.grid{position:absolute;inset:0;pointer-events:none;background:linear-gradient(to right,transparent 33%,#ffffff33 33%,#ffffff33 33.3%,transparent 33.3%,transparent 66%,#ffffff33 66%,#ffffff33 66.3%,transparent 66.3%),linear-gradient(to bottom,transparent 33%,#ffffff33 33%,#ffffff33 33.3%,transparent 33.3%,transparent 66%,#ffffff33 66%,#ffffff33 66.3%,transparent 66.3%)}#placeholder{position:absolute;inset:0;display:grid;place-content:center;text-align:center;padding:30px;color:#a6b0b4;pointer-events:none}button,.upload,a{font:inherit;border:0;border-radius:12px;padding:13px;background:#293238;color:white;text-align:center;cursor:pointer}button:disabled{opacity:.4;cursor:default}.primary{background:#a5edcd;color:#10271d;font-weight:700} .controls{display:grid;grid-template-columns:1fr 1fr;gap:10px}.wide{grid-column:1/-1}label.upload{display:block}input[type=file]{display:none}.opacity{display:flex;gap:12px;align-items:center;margin:15px 0;font-size:13px;color:#b6c0c3}input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}#status{font-size:13px;line-height:1.5;color:#b6c0c3;min-height:36px}#preview{width:100%;border-radius:12px;margin-top:12px}#save{display:block;text-decoration:none;margin-top:8px} [hidden]{display:none!important} .note{font-size:12px;color:#8e9ca1;line-height:1.5}
-</style></head><body><main><header><h1>FrameGuide <small>β</small></h1><small>V0.1</small></header><div class="stage" id="stage"><video id="camera" autoplay playsinline muted></video><div id="placeholder">Camera preview<br><small>Start the camera to begin</small></div><img id="reference" alt="Reference photo"><div class="grid"></div></div><div class="opacity"><span>Reference opacity</span><input id="opacity" type="range" min="0" max="100" value="40"><span id="percent">40%</span></div><div class="controls"><label class="upload" for="file">Upload reference</label><input id="file" type="file" accept="image/*"><button id="start">Start camera</button><button id="switch" disabled>Switch camera</button><button id="stop" disabled>Stop camera</button><button id="capture" class="wide primary" disabled>Take photo</button></div><p id="status" role="status">Choose a reference photo, then start the camera.</p><img id="preview" hidden alt="Captured photo"><a id="save" hidden download="frameguide-photo.jpg">Save photo</a><p class="note">Photos stay on your device. This prototype uses manual overlay alignment, not AI guidance yet. Camera access requires HTTPS or localhost.</p></main><script>
-const $=id=>document.getElementById(id);const video=$('camera'),ref=$('reference');let stream=null,facing='environment',refUrl=null,photoUrl=null,busy=false;const status=t=>$('status').textContent=t;
-$('file').addEventListener('change',e=>{const f=e.target.files[0];if(!f)return;const url=URL.createObjectURL(f);const test=new Image();test.onload=()=>{if(refUrl)URL.revokeObjectURL(refUrl);refUrl=url;ref.src=url;status('Reference loaded. Align your camera with the reference.');};test.onerror=()=>{URL.revokeObjectURL(url);status('Could not open this image. Try a JPG or PNG.');};test.src=url;});
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101315">
+<title>FrameGuide</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101315;color:#f4f5f5;font:16px system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:20px 16px 32px}
+header{display:flex;align-items:center;justify-content:space-between}
+h1{font-size:24px;letter-spacing:-1px;margin:0}
+small{color:#a6b0b4}
+.stage{position:relative;aspect-ratio:3/4;background:#20272b;border-radius:20px;overflow:hidden;margin:18px 0 12px;border:1px solid #343d42}
+video,#reference,.pose-layer{position:absolute;width:100%;height:100%;inset:0}
+video{object-fit:cover;z-index:0}
+#reference{object-fit:contain;pointer-events:none;opacity:.4;z-index:1}
+.pose-layer{pointer-events:none}
+#referencePose{z-index:2}
+#livePose{z-index:3}
+.grid{position:absolute;inset:0;z-index:4;pointer-events:none;background:linear-gradient(to right,transparent 33%,#ffffff33 33%,#ffffff33 33.3%,transparent 33.3%,transparent 66%,#ffffff33 66%,#ffffff33 66.3%,transparent 66.3%),linear-gradient(to bottom,transparent 33%,#ffffff33 33%,#ffffff33 33.3%,transparent 33.3%,transparent 66%,#ffffff33 66%,#ffffff33 66.3%,transparent 66.3%)}
+#placeholder{position:absolute;inset:0;z-index:5;display:grid;place-content:center;text-align:center;padding:30px;color:#a6b0b4;pointer-events:none}
+button,.upload,a{font:inherit;border:0;border-radius:12px;padding:13px;background:#293238;color:white;text-align:center;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+.primary{background:#a5edcd;color:#10271d;font-weight:700}
+.controls{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.wide{grid-column:1/-1}
+label.upload{display:block}
+input[type=file]{display:none}
+.opacity{display:flex;gap:12px;align-items:center;margin:15px 0;font-size:13px;color:#b6c0c3}
+input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
+#status{font-size:13px;line-height:1.5;color:#b6c0c3;min-height:36px}
+.pose-info{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.pose-chip{background:#20272b;border:1px solid #343d42;border-radius:10px;padding:10px;font-size:12px;line-height:1.4;color:#c4d0d2}
+.pose-chip strong{display:block;color:#f4f5f5;font-size:12px;margin-bottom:3px}
+#preview{width:100%;border-radius:12px;margin-top:12px}
+#save{display:block;text-decoration:none;margin-top:8px}
+[hidden]{display:none!important}
+.note{font-size:12px;color:#8e9ca1;line-height:1.5}
+</style>
+</head>
+<body>
+<main>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.2 · Pose detection</small></header>
+<div class="stage" id="stage">
+  <video id="camera" autoplay playsinline muted></video>
+  <img id="reference" alt="Reference photo">
+  <canvas id="referencePose" class="pose-layer" aria-hidden="true"></canvas>
+  <canvas id="livePose" class="pose-layer" aria-hidden="true"></canvas>
+  <div class="grid"></div>
+  <div id="placeholder">Camera preview<br><small>Start the camera to begin</small></div>
+</div>
+<div class="opacity"><span>Reference opacity</span><input id="opacity" type="range" min="0" max="100" value="40"><span id="percent">40%</span></div>
+<div class="controls">
+  <label class="upload" for="file">Upload reference</label>
+  <input id="file" type="file" accept="image/*">
+  <button id="start">Start camera</button>
+  <button id="switch" disabled>Switch camera</button>
+  <button id="stop" disabled>Stop camera</button>
+  <button id="capture" class="wide primary" disabled>Take photo</button>
+</div>
+<div class="pose-info">
+  <div class="pose-chip"><strong>Reference body</strong><span id="referencePoseStatus">Waiting for a photo</span></div>
+  <div class="pose-chip"><strong>Live body</strong><span id="livePoseStatus">Waiting for camera</span></div>
+</div>
+<p id="status" role="status">Upload a full-body reference photo, then start the camera.</p>
+<img id="preview" hidden alt="Captured photo">
+<a id="save" hidden download="frameguide-photo.jpg">Save photo</a>
+<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. This version detects body landmarks; automatic composition guidance comes next. Camera access requires HTTPS or localhost.</p>
+</main>
+<script type="module">
+const $=id=>document.getElementById(id);
+const video=$('camera'),ref=$('reference'),stage=$('stage');
+let stream=null,facing='environment',refUrl=null,photoUrl=null,busy=false;
+let poseLandmarker=null,poseInitPromise=null,poseMode='IMAGE',poseBusy=false;
+let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
+let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
+const status=t=>$('status').textContent=t;
+const POSE_CONNECTIONS=[
+ [0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],[9,10],
+ [11,12],[11,13],[13,15],[15,17],[15,19],[15,21],
+ [12,14],[14,16],[16,18],[16,20],[16,22],
+ [11,23],[12,24],[23,24],[23,25],[25,27],[27,29],[29,31],[27,31],
+ [24,26],[26,28],[28,30],[30,32],[28,32]
+];
+
+async function ensurePoseLandmarker(){
+  if(poseLandmarker)return poseLandmarker;
+  if(!poseInitPromise){
+    poseInitPromise=(async()=>{
+      const mp=await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs');
+      const vision=await mp.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm');
+      poseLandmarker=await mp.PoseLandmarker.createFromOptions(vision,{
+        baseOptions:{
+          modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
+          delegate:'CPU'
+        },
+        runningMode:'IMAGE',
+        numPoses:1,
+        minPoseDetectionConfidence:0.45,
+        minPosePresenceConfidence:0.45,
+        minTrackingConfidence:0.45
+      });
+      return poseLandmarker;
+    })().catch(error=>{poseInitPromise=null;throw error;});
+  }
+  return poseInitPromise;
+}
+async function setPoseMode(mode){
+  if(!poseLandmarker||poseMode===mode)return;
+  await poseLandmarker.setOptions({runningMode:mode});
+  poseMode=mode;
+}
+function clearCanvas(canvas){
+  const ctx=canvas.getContext('2d');
+  const w=stage.clientWidth,h=stage.clientHeight,dpr=Math.min(window.devicePixelRatio||1,2);
+  const bw=Math.max(1,Math.round(w*dpr)),bh=Math.max(1,Math.round(h*dpr));
+  if(canvas.width!==bw||canvas.height!==bh){canvas.width=bw;canvas.height=bh;}
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  return {ctx,w,h};
+}
+function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
+  const out=clearCanvas(canvas);
+  if(!landmarks||!sourceW||!sourceH)return;
+  const scale=fit==='cover'?Math.max(out.w/sourceW,out.h/sourceH):Math.min(out.w/sourceW,out.h/sourceH);
+  const offsetX=(out.w-sourceW*scale)/2,offsetY=(out.h-sourceH*scale)/2;
+  const point=i=>{
+    const p=landmarks[i];
+    if(!p||((p.visibility??1)<0.35))return null;
+    return {x:offsetX+p.x*sourceW*scale,y:offsetY+p.y*sourceH*scale};
+  };
+  const ctx=out.ctx;
+  ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle=color;ctx.fillStyle=color;
+  ctx.lineWidth=3;
+  for(const pair of POSE_CONNECTIONS){
+    const a=point(pair[0]),b=point(pair[1]);
+    if(!a||!b)continue;
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+  }
+  for(let i=0;i<landmarks.length;i++){
+    const p=point(i);if(!p)continue;
+    ctx.beginPath();ctx.arc(p.x,p.y,3.2,0,Math.PI*2);ctx.fill();
+  }
+}
+function redrawReference(){
+  if(referenceLandmarks&&referenceSize){
+    drawPose($('referencePose'),referenceLandmarks,referenceSize.width,referenceSize.height,'contain','#ffc46b');
+  }else clearCanvas($('referencePose'));
+}
+function redrawLive(){
+  if(liveLandmarks&&video.videoWidth){
+    drawPose($('livePose'),liveLandmarks,video.videoWidth,video.videoHeight,'cover','#62e6d2');
+  }else clearCanvas($('livePose'));
+}
+$('file').addEventListener('change',e=>{
+  const f=e.target.files[0];if(!f)return;
+  const url=URL.createObjectURL(f),test=new Image();
+  test.onload=async()=>{
+    if(refUrl)URL.revokeObjectURL(refUrl);
+    refUrl=url;ref.src=url;referenceLandmarks=null;referenceSize={width:test.naturalWidth,height:test.naturalHeight};
+    clearCanvas($('referencePose'));
+    $('referencePoseStatus').textContent='Loading pose model…';
+    status('Reference loaded. Analysing the person in the photo…');
+    poseBusy=true;
+    try{
+      const detector=await ensurePoseLandmarker();
+      await setPoseMode('IMAGE');
+      const result=detector.detect(test);
+      referenceLandmarks=result.landmarks?.[0]||null;
+      redrawReference();
+      $('referencePoseStatus').textContent=referenceLandmarks?'Person detected':'No clear full-body pose found';
+      status(referenceLandmarks?'Reference pose detected. Start the camera to compare the live pose.':'Photo loaded, but a full-body person was not detected. Try a clearer full-body photo.');
+    }catch(error){
+      $('referencePoseStatus').textContent='Detector unavailable';
+      status('Photo loaded. Pose detector could not load: '+error.message);
+    }finally{
+      if(stream&&poseLandmarker){try{await setPoseMode('VIDEO');}catch(error){status('Could not resume live pose detection: '+error.message);}}
+      poseBusy=false;
+    }
+  };
+  test.onerror=()=>{URL.revokeObjectURL(url);status('Could not open this image. Try a JPG or PNG.');};
+  test.src=url;
+});
 $('opacity').oninput=e=>{ref.style.opacity=e.target.value/100;$('percent').textContent=e.target.value+'%';};
-function stop(){if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;$('placeholder').hidden=false;$('capture').disabled=true;$('switch').disabled=true;$('stop').disabled=true;}
-async function start(){if(busy)return;busy=true;$('start').disabled=true;stop();try{if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera unavailable. Open this page over HTTPS or localhost in Safari or Chrome.');stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1080}}});video.srcObject=stream;await video.play();$('placeholder').hidden=true;$('capture').disabled=false;$('switch').disabled=false;$('stop').disabled=false;status('Camera ready. Match the reference, then take a photo.');}catch(e){stop();status('Camera error: '+e.message);}finally{busy=false;$('start').disabled=false;}}
-$('start').onclick=start;$('switch').onclick=()=>{facing=facing==='environment'?'user':'environment';start();};$('stop').onclick=()=>{stop();status('Camera stopped.');};
-$('capture').onclick=()=>{if(!video.videoWidth)return;const c=document.createElement('canvas');const ratio=$('stage').clientWidth/$('stage').clientHeight;let sw=video.videoWidth,sh=video.videoHeight;if(sw/sh>ratio)sw=sh*ratio;else sh=sw/ratio;c.width=Math.round(sw);c.height=Math.round(sh);c.getContext('2d').drawImage(video,(video.videoWidth-sw)/2,(video.videoHeight-sh)/2,sw,sh,0,0,c.width,c.height);c.toBlob(b=>{if(!b){status('Could not save photo.');return;}if(photoUrl)URL.revokeObjectURL(photoUrl);photoUrl=URL.createObjectURL(b);$('preview').src=photoUrl;$('preview').hidden=false;$('save').href=photoUrl;$('save').hidden=false;status('Photo captured without the reference overlay. Tap Save photo.');},'image/jpeg',.95);};window.addEventListener('pagehide',stop);
-</script></body></html>
+function stopPoseLoop(){
+  poseLoopActive=false;liveLandmarks=null;lastLiveDetected=null;
+  clearCanvas($('livePose'));
+  $('livePoseStatus').textContent='Waiting for camera';
+}
+function stop(){
+  stopPoseLoop();
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;video.srcObject=null;
+  $('placeholder').hidden=false;
+  $('capture').disabled=true;$('switch').disabled=true;$('stop').disabled=true;
+}
+function startPoseLoop(){
+  if(poseLoopActive)return;
+  poseLoopActive=true;lastPoseTime=0;lastVideoTime=-1;
+  const tick=now=>{
+    if(!poseLoopActive)return;
+    requestAnimationFrame(tick);
+    if(!poseLandmarker||poseBusy||!stream||video.readyState<2||now-lastPoseTime<120||video.currentTime===lastVideoTime)return;
+    lastPoseTime=now;lastVideoTime=video.currentTime;
+    try{
+      const result=poseLandmarker.detectForVideo(video,now);
+      liveLandmarks=result.landmarks?.[0]||null;
+      redrawLive();
+      const detected=!!liveLandmarks;
+      if(detected!==lastLiveDetected){
+        $('livePoseStatus').textContent=detected?'Person detected':'No person detected';
+        lastLiveDetected=detected;
+      }
+    }catch(error){
+      $('livePoseStatus').textContent='Detection paused';
+      status('Pose detection error: '+error.message);
+    }
+  };
+  requestAnimationFrame(tick);
+}
+async function start(){
+  if(busy)return;
+  busy=true;$('start').disabled=true;stop();
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera unavailable. Open this page over HTTPS or localhost in Safari or Chrome.');
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}}});
+    video.srcObject=stream;await video.play();
+    $('placeholder').hidden=true;
+    $('capture').disabled=false;$('switch').disabled=false;$('stop').disabled=false;
+    $('livePoseStatus').textContent='Loading detector…';
+    status('Camera ready. Loading the on-device pose detector…');
+    try{
+      await ensurePoseLandmarker();
+      await setPoseMode('VIDEO');
+      startPoseLoop();
+      $('livePoseStatus').textContent='Looking for a person…';
+      status('Camera ready. Stand back so your full body is visible.');
+    }catch(error){
+      $('livePoseStatus').textContent='Detector unavailable';
+      status('Camera works, but the pose model could not load: '+error.message);
+    }
+  }catch(error){
+    stop();status('Camera error: '+error.message);
+  }finally{
+    busy=false;$('start').disabled=false;
+  }
+}
+$('start').onclick=start;
+$('switch').onclick=()=>{facing=facing==='environment'?'user':'environment';start();};
+$('stop').onclick=()=>{stop();status('Camera stopped.');};
+$('capture').onclick=()=>{
+  if(!video.videoWidth)return;
+  const c=document.createElement('canvas');
+  const ratio=$('stage').clientWidth/$('stage').clientHeight;
+  let sw=video.videoWidth,sh=video.videoHeight;
+  if(sw/sh>ratio)sw=sh*ratio;else sh=sw/ratio;
+  c.width=Math.round(sw);c.height=Math.round(sh);
+  c.getContext('2d').drawImage(video,(video.videoWidth-sw)/2,(video.videoHeight-sh)/2,sw,sh,0,0,c.width,c.height);
+  c.toBlob(b=>{
+    if(!b){status('Could not save photo.');return;}
+    if(photoUrl)URL.revokeObjectURL(photoUrl);
+    photoUrl=URL.createObjectURL(b);$('preview').src=photoUrl;$('preview').hidden=false;
+    $('save').href=photoUrl;$('save').hidden=false;
+    status('Photo captured without guide overlays. Tap Save photo.');
+  },'image/jpeg',.95);
+};
+window.addEventListener('resize',()=>{redrawReference();redrawLive();});
+window.addEventListener('pagehide',stop);
+</script>
+</body>
+</html>
