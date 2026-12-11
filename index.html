@@ -45,6 +45,12 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 .pose-match-top{display:flex;justify-content:space-between;align-items:center;font-size:13px;margin-bottom:5px}
 #poseScore{font-weight:700;color:#ffc46b;font-variant-numeric:tabular-nums}
 #poseAdvice{min-height:18px}
+.coach-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.coach-card{background:#182024;border:1px solid #354148;border-radius:10px;padding:10px;min-width:0}
+.coach-card span{display:block;font-size:10px;letter-spacing:.08em;color:#91a0a5;margin-bottom:6px}
+.coach-card strong{font-size:13px;line-height:1.4;display:block;overflow-wrap:anywhere}
+.voice-toggle{width:100%;margin-top:10px;background:#344148;font-size:13px}
+.voice-toggle.active{background:#a5edcd;color:#10271d;font-weight:700}
 #preview{width:100%;border-radius:12px;margin-top:12px}
 #save{display:block;text-decoration:none;margin-top:8px}
 [hidden]{display:none!important}
@@ -53,7 +59,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.3.1 · Pose matching</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.4 · Photographer + subject coach</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -84,11 +90,16 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
     <div class="pose-match-top"><strong>Pose similarity</strong><span id="poseScore">--</span></div>
     <div id="poseAdvice" class="guide-detail">Pose comparison will appear when both people are detected.</div>
   </div>
+  <div class="coach-grid">
+    <div class="coach-card"><span>PHOTOGRAPHER</span><strong id="cameraAdvice">等待构图分析</strong></div>
+    <div class="coach-card"><span>SUBJECT</span><strong id="subjectAdvice">等待姿势分析</strong></div>
+  </div>
+  <button id="voiceToggle" class="voice-toggle" type="button">🔊 语音指导：关闭</button>
 </section>
 <p id="status" role="status">Upload a full-body reference photo, then start the camera.</p>
 <img id="preview" hidden alt="Captured photo">
 <a id="save" hidden download="frameguide-photo.jpg">Save photo</a>
-<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. This version compares framing and approximate 2D joint angles. Camera access requires HTTPS or localhost.</p>
+<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. This version separates camera framing advice from subject pose advice. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
 </main>
 <script type="module">
 const $=id=>document.getElementById(id);
@@ -98,6 +109,7 @@ let poseLandmarker=null,poseInitPromise=null,poseMode='IMAGE',poseBusy=false;
 let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
 let lastGuideAt=0,smoothedScore=null,smoothedPoseScore=null;
+let voiceEnabled=false,lastSpokenText='',lastSpokenAt=0;
 const status=t=>$('status').textContent=t;
 const POSE_CONNECTIONS=[
  [0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],[9,10],
@@ -243,6 +255,26 @@ function jointAngle(a,b,c){
   const cosine=Math.max(-1,Math.min(1,(v1.x*v2.x+v1.y*v2.y)/(n1*n2)));
   return Math.acos(cosine)*180/Math.PI;
 }
+function speakGuidance(force=false){
+  if(!voiceEnabled||!('speechSynthesis' in window)||typeof SpeechSynthesisUtterance==='undefined')return;
+  const cameraText=$('cameraAdvice').textContent;
+  const subjectText=$('subjectAdvice').textContent;
+  const text=[cameraText,subjectText].filter(Boolean).join('。');
+  if(!text||text===lastSpokenText||(!force&&Date.now()-lastSpokenAt<5000))return;
+  window.speechSynthesis.cancel();
+  const utterance=new SpeechSynthesisUtterance(text);
+  utterance.lang='zh-CN';
+  utterance.rate=0.92;
+  utterance.pitch=1;
+  window.speechSynthesis.speak(utterance);
+  lastSpokenText=text;
+  lastSpokenAt=Date.now();
+}
+function setCoachAdvice(cameraText,subjectText){
+  $('cameraAdvice').textContent=cameraText;
+  $('subjectAdvice').textContent=subjectText;
+  speakGuidance();
+}
 function comparePose(reference,current){
   const joints=[
     {label:'左臂',points:[11,13,15]},
@@ -259,7 +291,7 @@ function comparePose(reference,current){
     const ra=jointAngle(reference[a],reference[b],reference[c]);
     const ca=jointAngle(current[a],current[b],current[c]);
     if(ra===null||ca===null)continue;
-    diffs.push({...joint,diff:Math.abs(ra-ca)});
+    diffs.push({...joint,diff:Math.abs(ra-ca),delta:ca-ra,targetAngle:ra,currentAngle:ca});
   }
   if(diffs.length<2)return null;
   const average=diffs.reduce((sum,item)=>sum+item.diff,0)/diffs.length;
@@ -275,19 +307,19 @@ function updateGuide(force=false){
   if(!referenceLandmarks){
     message.textContent='先上传一张清晰的人物参考照片';
     detail.textContent='尽量选择人物全身可见、没有被遮挡的照片。';
-    scoreEl.textContent='--';bar.style.width='0%';resetPose();return;
+    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('先上传参考照片','等待姿势识别');return;
   }
   if(!stream||!liveLandmarks||!video.videoWidth){
     message.textContent='让人物进入摄像头画面';
     detail.textContent='请尽量让人物全身进入取景框，并保持光线充足。';
-    scoreEl.textContent='--';bar.style.width='0%';resetPose();return;
+    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('让人物进入取景框','等待实时姿势识别');return;
   }
   const target=getStageBodyBox(referenceLandmarks,referenceSize.width,referenceSize.height,'contain');
   const current=getStageBodyBox(liveLandmarks,video.videoWidth,video.videoHeight,'cover');
   if(!target||!current){
     message.textContent='请调整站位，让人体关键点更清晰';
     detail.textContent='尽量避免遮挡，并确保头部、躯干和腿部可见。';
-    scoreEl.textContent='--';bar.style.width='0%';resetPose();return;
+    scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('调整人物站位或距离','确保身体关键点清晰可见');return;
   }
   const dx=current.cx-target.cx,dy=current.cy-target.cy;
   const sizeRatio=current.height/target.height;
@@ -313,21 +345,33 @@ function updateGuide(force=false){
     poseAdviceEl.textContent='部分手腕、肘部或膝踝关键点不可见，暂时无法比较姿势。';
     smoothedPoseScore=null;
   }
-  const tips=[];
-  if(dx< -0.045)tips.push('手机向左平移');
-  else if(dx>0.045)tips.push('手机向右平移');
-  if(dy< -0.055)tips.push('镜头稍微向上抬');
-  else if(dy>0.055)tips.push('镜头稍微向下压');
-  if(sizeRatio<0.88)tips.push('靠近人物');
-  else if(sizeRatio>1.12)tips.push('稍微后退');
-  if(tips.length){
-    message.textContent=tips[0];
-    detail.textContent=tips.slice(1).join(' · ')||'慢慢调整，观察匹配分数变化。';
+  const cameraTips=[];
+  if(dx< -0.045)cameraTips.push('镜头向左转，让人物向右进入画面');
+  else if(dx>0.045)cameraTips.push('镜头向右转，让人物向左进入画面');
+  if(dy< -0.055)cameraTips.push('镜头稍微向上抬');
+  else if(dy>0.055)cameraTips.push('镜头稍微向下压');
+  if(sizeRatio<0.88)cameraTips.push('靠近人物，或适当放大');
+  else if(sizeRatio>1.12)cameraTips.push('稍微后退，或缩小画面');
+  const notable=poseComparison?poseComparison.diffs.filter(item=>item.diff>=25).slice(0,2):[];
+  const subjectTips=notable.map(item=>{
+    const action=item.delta>0?'弯曲':'伸展';
+    return '被拍摄者'+action+item.label;
+  });
+  setCoachAdvice(
+    cameraTips.length?cameraTips.join('；'):'镜头位置和人物大小已接近参考',
+    subjectTips.length?subjectTips.join('；'):'被拍摄者保持当前姿势'
+  );
+  if(cameraTips.length){
+    message.textContent=cameraTips[0];
+    detail.textContent=cameraTips.slice(1).join(' · ')||'调整镜头后，观察匹配度是否上升。';
+  }else if(subjectTips.length){
+    message.textContent='取景已接近，请调整人物姿势';
+    detail.textContent=subjectTips.join('；');
   }else{
-    message.textContent=score>=88?'构图位置和大小接近参考照片':'构图位置和大小基本对齐';
+    message.textContent=score>=88?'构图接近参考照片，可以准备拍摄':'构图位置和大小基本对齐';
     detail.textContent=poseScore!==null&&poseScore<70
-      ? '取景已接近目标，但人物姿势仍有差异。请先调整人物姿势。'
-      : '人物位置和画面占比已接近目标。分数是辅助指标，不代表照片质量。';
+      ? '人物姿势仍有差异。请参考下方人物指导进行微调。'
+      : '人物位置、大小和可见关节角度已比较接近。分数仅作辅助参考。';
   }
 }
 function redrawReference(){
@@ -437,6 +481,19 @@ async function start(){
   }
 }
 $('start').onclick=start;
+$('voiceToggle').onclick=()=>{
+  voiceEnabled=!voiceEnabled;
+  const button=$('voiceToggle');
+  button.classList.toggle('active',voiceEnabled);
+  button.textContent=voiceEnabled?'🔊 语音指导：开启':'🔊 语音指导：关闭';
+  if(!voiceEnabled){
+    if('speechSynthesis' in window)window.speechSynthesis.cancel();
+    lastSpokenText='';
+  }else{
+    lastSpokenText='';
+    speakGuidance(true);
+  }
+};
 $('switch').onclick=()=>{facing=facing==='environment'?'user':'environment';start();};
 $('stop').onclick=()=>{stop();status('Camera stopped.');};
 $('capture').onclick=()=>{
