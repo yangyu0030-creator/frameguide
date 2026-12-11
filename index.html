@@ -87,8 +87,13 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
   <div class="pose-chip"><strong>Reference body</strong><span id="referencePoseStatus">Waiting for a photo</span></div>
   <div class="pose-chip"><strong>Live body</strong><span id="livePoseStatus">Waiting for camera</span></div>
 </div>
+<section id="referencePeoplePicker" class="people-picker" hidden>
+  <div class="people-picker-title">从参考照片中选择目标人物</div>
+  <div id="referencePeopleButtons" class="people-buttons"></div>
+  <p class="people-hint">先选择参考照片里希望匹配的人物，再从实时画面中选择对应的人。</p>
+</section>
 <section id="peoplePicker" class="people-picker" hidden>
-  <div class="people-picker-title">选择要指导的人</div>
+  <div class="people-picker-title">选择实时画面中的目标人物</div>
   <div id="peopleButtons" class="people-buttons"></div>
   <p class="people-hint">点击人物按钮，或直接点击取景画面中的人体，选择指导对象。</p>
 </section>
@@ -110,7 +115,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 <p id="status" role="status">Upload a full-body reference photo, then start the camera.</p>
 <img id="preview" hidden alt="Captured photo">
 <a id="save" hidden download="frameguide-photo.jpg">Save photo</a>
-<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. Detects up to four people. Select a target by tapping a person or using the person buttons; guidance applies only to the selected person. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
+<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. Detects up to four people in both the reference photo and live camera. Select the target in the reference photo first, then select the matching person in the camera view. Guidance applies only to the selected pair. Voice guidance is optional. Camera access requires HTTPS or localhost.</p>
 </main>
 <script type="module">
 const $=id=>document.getElementById(id);
@@ -119,6 +124,7 @@ let stream=null,facing='environment',refUrl=null,photoUrl=null,busy=false;
 let poseLandmarker=null,poseInitPromise=null,poseMode='IMAGE',poseBusy=false;
 let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
+let referencePersons=[],selectedReferencePersonId=null;
 let livePersons=[],selectedPersonId=null,nextPersonId=1,personTracks=new Map();
 let lastGuideAt=0,smoothedScore=null,smoothedPoseScore=null;
 let voiceEnabled=false,lastSpokenText='',lastSpokenAt=0;
@@ -239,15 +245,15 @@ function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
     ctx.beginPath();ctx.arc(p.x,p.y,3.2,0,Math.PI*2);ctx.fill();
   }
 }
-function drawPoseCollection(canvas,persons,sourceW,sourceH,fit){
+function drawPoseCollection(canvas,persons,sourceW,sourceH,fit,selectedId,selectedColor='#62e6d2',otherColor='#91a9c2',targetLabel='TARGET'){
   const out=clearCanvas(canvas);
   if(!persons?.length||!sourceW||!sourceH)return;
   const scale=fit==='cover'?Math.max(out.w/sourceW,out.h/sourceH):Math.min(out.w/sourceW,out.h/sourceH);
   const offsetX=(out.w-sourceW*scale)/2,offsetY=(out.h-sourceH*scale)/2;
   const ctx=out.ctx;
   for(const person of persons){
-    const selected=person.id===selectedPersonId;
-    const color=selected?'#62e6d2':'#91a9c2';
+    const selected=person.id===selectedId;
+    const color=selected?selectedColor:otherColor;
     const point=i=>{
       const p=person.landmarks[i];
       if(!p||((p.visibility??1)<0.35))return null;
@@ -273,7 +279,7 @@ function drawPoseCollection(canvas,persons,sourceW,sourceH,fit){
       ctx.strokeRect(x,y,box.width*out.w,box.height*out.h);
       ctx.setLineDash([]);
       if(selected){
-        ctx.fillStyle='#a5edcd';ctx.font='12px system-ui';ctx.fillText('TARGET',x+4,Math.max(14,y-6));
+        ctx.fillStyle=selectedColor;ctx.font='12px system-ui';ctx.fillText(targetLabel,x+4,Math.max(14,y-6));
       }
     }
   }
@@ -311,10 +317,35 @@ function updateTrackedPeople(detections,now){
     id:ids[i],landmarks:candidate.landmarks,cx:candidate.center.x,cy:candidate.center.y
   })).sort((a,b)=>a.cx-b.cx);
   if(selectedPersonId===null&&livePersons.length){
-    selectedPersonId=livePersons[Math.floor(livePersons.length/2)].id;
+    const targetCenter=referenceLandmarks?personCenter(referenceLandmarks).x:0.5;
+    selectedPersonId=livePersons.reduce((best,person)=>Math.abs(person.cx-targetCenter)<Math.abs(best.cx-targetCenter)?person:best,livePersons[0]).id;
   }
   liveLandmarks=livePersons.find(person=>person.id===selectedPersonId)?.landmarks||null;
   renderPeoplePicker();
+}
+function renderReferencePeoplePicker(){
+  const panel=$('referencePeoplePicker'),buttons=$('referencePeopleButtons');
+  buttons.replaceChildren();
+  if(!referencePersons.length||referencePersons.length<2){panel.hidden=true;return;}
+  panel.hidden=false;
+  referencePersons.forEach((person,index)=>{
+    const button=document.createElement('button');
+    const position=index===0?'左侧':index===referencePersons.length-1?'右侧':'中间';
+    button.className='person-option'+(person.id===selectedReferencePersonId?' selected':'');
+    button.textContent='参考人物 '+(index+1)+' · '+position+(person.id===selectedReferencePersonId?' ✓':'');
+    button.setAttribute('aria-pressed',person.id===selectedReferencePersonId?'true':'false');
+    button.addEventListener('click',()=>selectReferencePerson(person.id));
+    buttons.append(button);
+  });
+}
+function selectReferencePerson(id){
+  selectedReferencePersonId=id;
+  referenceLandmarks=referencePersons.find(person=>person.id===id)?.landmarks||null;
+  smoothedScore=null;smoothedPoseScore=null;
+  renderReferencePeoplePicker();
+  redrawReference();
+  updateGuide(true);
+  if(referenceLandmarks)status('已选择参考照片中的目标人物。请在实时画面中选择对应的人物。');
 }
 function renderPeoplePicker(){
   const panel=$('peoplePicker'),buttons=$('peopleButtons');
@@ -419,7 +450,7 @@ function updateGuide(force=false){
   const resetPose=()=>{poseScoreEl.textContent='--';poseAdviceEl.textContent='需要同时识别到参考人物和实时人物。';smoothedPoseScore=null;};
   if(!referenceLandmarks){
     message.textContent='先上传一张清晰的人物参考照片';
-    detail.textContent='尽量选择人物全身可见、没有被遮挡的照片。';
+    detail.textContent=referencePersons.length>1?'请先在参考照片人物列表中选择目标人物。':'尽量选择人物全身可见、没有被遮挡的照片。';
     scoreEl.textContent='--';bar.style.width='0%';resetPose();setCoachAdvice('先上传参考照片','等待姿势识别');return;
   }
   if(!stream||!liveLandmarks||!video.videoWidth){
@@ -488,14 +519,17 @@ function updateGuide(force=false){
   }
 }
 function redrawReference(){
-  if(referenceLandmarks&&referenceSize){
+  if(referencePersons.length&&referenceSize){
+    drawPoseCollection($('referencePose'),referencePersons,referenceSize.width,referenceSize.height,'contain',selectedReferencePersonId,'#ffc46b','#91a9c2','REFERENCE');
+  }else if(referenceLandmarks&&referenceSize){
     drawPose($('referencePose'),referenceLandmarks,referenceSize.width,referenceSize.height,'contain','#ffc46b');
   }else clearCanvas($('referencePose'));
+  renderReferencePeoplePicker();
   updateGuide(true);
 }
 function redrawLive(){
   if(livePersons.length&&video.videoWidth){
-    drawPoseCollection($('livePose'),livePersons,video.videoWidth,video.videoHeight,'cover');
+    drawPoseCollection($('livePose'),livePersons,video.videoWidth,video.videoHeight,'cover',selectedPersonId,'#62e6d2','#91a9c2','TARGET');
   }else clearCanvas($('livePose'));
   updateGuide();
 }
@@ -504,7 +538,8 @@ $('file').addEventListener('change',e=>{
   const url=URL.createObjectURL(f),test=new Image();
   test.onload=async()=>{
     if(refUrl)URL.revokeObjectURL(refUrl);
-    refUrl=url;ref.src=url;referenceLandmarks=null;referenceSize={width:test.naturalWidth,height:test.naturalHeight};
+    refUrl=url;ref.src=url;referenceLandmarks=null;referencePersons=[];selectedReferencePersonId=null;referenceSize={width:test.naturalWidth,height:test.naturalHeight};
+    renderReferencePeoplePicker();
     clearCanvas($('referencePose'));
     $('referencePoseStatus').textContent='Loading pose model…';
     status('Reference loaded. Analysing the person in the photo…');
@@ -513,11 +548,22 @@ $('file').addEventListener('change',e=>{
       const detector=await ensurePoseLandmarker();
       await setPoseMode('IMAGE');
       const result=detector.detect(test);
-      referenceLandmarks=result.landmarks?.[0]||null;
+      const detectedReference=result.landmarks||[];
+      referencePersons=detectedReference.map((landmarks,index)=>({
+        id:'reference-'+(index+1),landmarks,center:personCenter(landmarks)
+      })).sort((a,b)=>a.center.x-b.center.x).map((person,index)=>({...person,id:'reference-'+(index+1)}));
+      selectedReferencePersonId=referencePersons[0]?.id||null;
+      referenceLandmarks=referencePersons.find(person=>person.id===selectedReferencePersonId)?.landmarks||null;
       redrawReference();
-      $('referencePoseStatus').textContent=referenceLandmarks?'Person detected':'No clear full-body pose found';
-      status(referenceLandmarks?'Reference pose detected. Start the camera to compare the live pose.':'Photo loaded, but a full-body person was not detected. Try a clearer full-body photo.');
+      $('referencePoseStatus').textContent=referencePersons.length
+        ? referencePersons.length+' '+(referencePersons.length===1?'person':'people')+' detected'
+        : 'No clear full-body pose found';
+      status(referencePersons.length>1
+        ? 'Reference photo: '+referencePersons.length+' people detected. Choose the person you want to match.'
+        : referenceLandmarks?'Reference pose detected. Start the camera to compare the live pose.':'Photo loaded, but a full-body person was not detected. Try a clearer full-body photo.');
     }catch(error){
+      referencePersons=[];selectedReferencePersonId=null;referenceLandmarks=null;
+      renderReferencePeoplePicker();
       $('referencePoseStatus').textContent='Detector unavailable';
       status('Photo loaded. Pose detector could not load: '+error.message);
     }finally{
@@ -533,6 +579,7 @@ function stopPoseLoop(){
   poseLoopActive=false;liveLandmarks=null;livePersons=[];selectedPersonId=null;personTracks.clear();lastLiveDetected=null;smoothedScore=null;smoothedPoseScore=null;
   clearCanvas($('livePose'));
   renderPeoplePicker();
+  renderReferencePeoplePicker();
   $('livePoseStatus').textContent='Waiting for camera';
   updateGuide(true);
 }
