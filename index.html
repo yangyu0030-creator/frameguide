@@ -28,8 +28,11 @@ button:disabled{opacity:.4;cursor:default}
 .wide{grid-column:1/-1}
 label.upload{display:block}
 input[type=file]{display:none}
-.opacity{display:flex;gap:12px;align-items:center;margin:15px 0;font-size:13px;color:#b6c0c3}
+.opacity{display:flex;gap:12px;align-items:center;margin:15px 0 8px;font-size:13px;color:#b6c0c3}
 input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
+.overlay-control{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0 14px;font-size:13px;color:#b6c0c3}
+.overlay-control button{padding:8px 12px;font-size:12px;background:#293238;border:1px solid #46545a}
+.overlay-control button:active{background:#3b484e}
 #status{font-size:13px;line-height:1.5;color:#b6c0c3;min-height:36px}
 .pose-info{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
 .pose-chip{background:#20272b;border:1px solid #343d42;border-radius:10px;padding:10px;font-size:12px;line-height:1.4;color:#c4d0d2}
@@ -65,7 +68,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.6.2 · Camera and upload fix</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.6.3 · Minimal pose overlays</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -75,6 +78,10 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
   <div id="placeholder">Camera preview<br><small>Start the camera to begin</small></div>
 </div>
 <div class="opacity"><span>Reference opacity</span><input id="opacity" type="range" min="0" max="100" value="40"><span id="percent">40%</span></div>
+<div class="overlay-control">
+  <span>辅助骨架显示</span>
+  <button id="overlayToggle" type="button" aria-label="切换辅助骨架显示方式">仅目标人物</button>
+</div>
 <div class="controls">
   <label class="upload" for="file">Upload reference</label>
   <input id="file" type="file" accept="image/*">
@@ -126,6 +133,7 @@ let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
 let referencePersons=[],selectedReferencePersonId=null;
 let livePersons=[],selectedPersonId=null,nextPersonId=1,personTracks=new Map();
+let overlayMode='selected';
 let lastGuideAt=0,smoothedScore=null,smoothedPoseScore=null;
 let voiceEnabled=false,lastSpokenText='',lastSpokenAt=0;
 const status=t=>$('status').textContent=t;
@@ -222,7 +230,7 @@ function clearCanvas(canvas){
 }
 function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
   const out=clearCanvas(canvas);
-  if(!landmarks||!sourceW||!sourceH)return;
+  if(overlayMode==='off'||!landmarks||!sourceW||!sourceH)return;
   const scale=fit==='cover'?Math.max(out.w/sourceW,out.h/sourceH):Math.min(out.w/sourceW,out.h/sourceH);
   const offsetX=(out.w-sourceW*scale)/2,offsetY=(out.h-sourceH*scale)/2;
   const point=i=>{
@@ -231,8 +239,9 @@ function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
     return {x:offsetX+p.x*sourceW*scale,y:offsetY+p.y*sourceH*scale};
   };
   const ctx=out.ctx;
+  ctx.save();ctx.globalAlpha=0.38;
   ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle=color;ctx.fillStyle=color;
-  ctx.lineWidth=3;
+  ctx.lineWidth=1.8;
   for(const pair of POSE_CONNECTIONS){
     const a=point(pair[0]),b=point(pair[1]);
     if(!a||!b)continue;
@@ -240,25 +249,29 @@ function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
   }
   for(let i=0;i<landmarks.length;i++){
     const p=point(i);if(!p)continue;
-    ctx.beginPath();ctx.arc(p.x,p.y,3.2,0,Math.PI*2);ctx.fill();
+    ctx.beginPath();ctx.arc(p.x,p.y,2,0,Math.PI*2);ctx.fill();
   }
+  ctx.restore();
 }
 function drawPoseCollection(canvas,persons,sourceW,sourceH,fit,selectedId,selectedColor='#62e6d2',otherColor='#91a9c2',targetLabel='TARGET'){
   const out=clearCanvas(canvas);
-  if(!persons?.length||!sourceW||!sourceH)return;
+  if(overlayMode==='off'||!persons?.length||!sourceW||!sourceH)return;
   const scale=fit==='cover'?Math.max(out.w/sourceW,out.h/sourceH):Math.min(out.w/sourceW,out.h/sourceH);
   const offsetX=(out.w-sourceW*scale)/2,offsetY=(out.h-sourceH*scale)/2;
   const ctx=out.ctx;
   for(const person of persons){
     const selected=person.id===selectedId;
+    if(overlayMode==='selected'&&!selected)continue;
     const color=selected?selectedColor:otherColor;
+    ctx.save();
+    ctx.globalAlpha=selected?0.42:0.13;
     const point=i=>{
       const p=person.landmarks[i];
       if(!p||((p.visibility??1)<0.35))return null;
       return {x:offsetX+p.x*sourceW*scale,y:offsetY+p.y*sourceH*scale};
     };
     ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle=color;ctx.fillStyle=color;
-    ctx.lineWidth=selected?3.5:2;
+    ctx.lineWidth=selected?1.8:1;
     for(const pair of POSE_CONNECTIONS){
       const a=point(pair[0]),b=point(pair[1]);
       if(!a||!b)continue;
@@ -266,20 +279,19 @@ function drawPoseCollection(canvas,persons,sourceW,sourceH,fit,selectedId,select
     }
     for(let i=0;i<person.landmarks.length;i++){
       const p=point(i);if(!p)continue;
-      ctx.beginPath();ctx.arc(p.x,p.y,selected?3.5:2.5,0,Math.PI*2);ctx.fill();
+      ctx.beginPath();ctx.arc(p.x,p.y,selected?2:1.4,0,Math.PI*2);ctx.fill();
     }
     const box=getStageBodyBox(person.landmarks,sourceW,sourceH,fit);
-    if(box){
+    if(box&&selected){
       const x=box.cx*out.w-box.width*out.w/2,y=box.cy*out.h-box.height*out.h/2;
-      ctx.strokeStyle=selected?'#a5edcd':'#91a9c2';
-      ctx.lineWidth=selected?2.5:1.2;
-      ctx.setLineDash(selected?[]:[5,4]);
+      ctx.strokeStyle=selectedColor;
+      ctx.globalAlpha=0.22;
+      ctx.lineWidth=1;
+      ctx.setLineDash([4,5]);
       ctx.strokeRect(x,y,box.width*out.w,box.height*out.h);
       ctx.setLineDash([]);
-      if(selected){
-        ctx.fillStyle=selectedColor;ctx.font='12px system-ui';ctx.fillText(targetLabel,x+4,Math.max(14,y-6));
-      }
     }
+    ctx.restore();
   }
 }
 function convertMoveNetPose(pose,sourceW,sourceH){
@@ -555,6 +567,13 @@ function updateGuide(force=false){
       : '人物位置、大小和可见关节角度已比较接近。分数仅作辅助参考。';
   }
 }
+function updateOverlayButton(){
+  const button=$('overlayToggle');
+  if(!button)return;
+  const labels={off:'关闭',selected:'仅目标人物',all:'所有人物'};
+  button.textContent=labels[overlayMode];
+  button.setAttribute('aria-label','辅助骨架显示：'+labels[overlayMode]+'。点击切换');
+}
 function redrawReference(){
   if(referencePersons.length&&referenceSize){
     drawPoseCollection($('referencePose'),referencePersons,referenceSize.width,referenceSize.height,'contain',selectedReferencePersonId,'#ffc46b','#91a9c2','REFERENCE');
@@ -612,6 +631,13 @@ $('file').addEventListener('change',e=>{
   test.src=url;
 });
 $('opacity').oninput=e=>{ref.style.opacity=e.target.value/100;$('percent').textContent=e.target.value+'%';};
+$('overlayToggle').onclick=()=>{
+  overlayMode=overlayMode==='selected'?'off':overlayMode==='off'?'all':'selected';
+  updateOverlayButton();
+  redrawReference();
+  redrawLive();
+};
+updateOverlayButton();
 function stopPoseLoop(){
   poseLoopActive=false;liveLandmarks=null;livePersons=[];selectedPersonId=null;personTracks.clear();lastLiveDetected=null;smoothedScore=null;smoothedPoseScore=null;
   clearCanvas($('livePose'));
