@@ -34,6 +34,13 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 .pose-info{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
 .pose-chip{background:#20272b;border:1px solid #343d42;border-radius:10px;padding:10px;font-size:12px;line-height:1.4;color:#c4d0d2}
 .pose-chip strong{display:block;color:#f4f5f5;font-size:12px;margin-bottom:3px}
+.guide-panel{background:#20272b;border:1px solid #3a464b;border-radius:14px;padding:14px;margin:12px 0}
+.guide-top{display:flex;align-items:center;justify-content:space-between;font-size:14px}
+#matchScore{font-weight:700;color:#a5edcd;font-variant-numeric:tabular-nums}
+.meter{height:7px;background:#414b50;border-radius:99px;overflow:hidden;margin:10px 0}
+#matchBar{height:100%;width:0;background:#a5edcd;border-radius:99px;transition:width .2s ease}
+#guideMessage{font-size:18px;font-weight:700;line-height:1.35;margin:8px 0;color:#f4f5f5}
+.guide-detail{font-size:12px;color:#a6b0b4;line-height:1.45}
 #preview{width:100%;border-radius:12px;margin-top:12px}
 #save{display:block;text-decoration:none;margin-top:8px}
 [hidden]{display:none!important}
@@ -42,7 +49,7 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
 </head>
 <body>
 <main>
-<header><h1>FrameGuide <small>β</small></h1><small>V0.2.1 · Load diagnostics</small></header>
+<header><h1>FrameGuide <small>β</small></h1><small>V0.3 · Composition guide</small></header>
 <div class="stage" id="stage">
   <video id="camera" autoplay playsinline muted></video>
   <img id="reference" alt="Reference photo">
@@ -64,10 +71,16 @@ input[type=range]{flex:1;accent-color:#a5edcd;min-width:0}
   <div class="pose-chip"><strong>Reference body</strong><span id="referencePoseStatus">Waiting for a photo</span></div>
   <div class="pose-chip"><strong>Live body</strong><span id="livePoseStatus">Waiting for camera</span></div>
 </div>
+<section class="guide-panel" aria-live="polite">
+  <div class="guide-top"><strong>Composition guide</strong><span id="matchScore">--</span></div>
+  <div class="meter"><div id="matchBar"></div></div>
+  <div id="guideMessage">Upload a reference photo and start the camera to get guidance.</div>
+  <div id="guideDetail" class="guide-detail">This version compares subject position and size.</div>
+</section>
 <p id="status" role="status">Upload a full-body reference photo, then start the camera.</p>
 <img id="preview" hidden alt="Captured photo">
 <a id="save" hidden download="frameguide-photo.jpg">Save photo</a>
-<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. This version detects body landmarks; automatic composition guidance comes next. Camera access requires HTTPS or localhost.</p>
+<p class="note">Pose detection runs locally in your browser. The first model load needs an internet connection. This version compares reference and live body position and size. Camera access requires HTTPS or localhost.</p>
 </main>
 <script type="module">
 const $=id=>document.getElementById(id);
@@ -76,6 +89,7 @@ let stream=null,facing='environment',refUrl=null,photoUrl=null,busy=false;
 let poseLandmarker=null,poseInitPromise=null,poseMode='IMAGE',poseBusy=false;
 let poseLoopActive=false,lastPoseTime=0,lastVideoTime=-1;
 let referenceLandmarks=null,referenceSize=null,liveLandmarks=null,lastLiveDetected=null;
+let lastGuideAt=0,smoothedScore=null;
 const status=t=>$('status').textContent=t;
 const POSE_CONNECTIONS=[
  [0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],[9,10],
@@ -193,15 +207,83 @@ function drawPose(canvas,landmarks,sourceW,sourceH,fit,color){
     ctx.beginPath();ctx.arc(p.x,p.y,3.2,0,Math.PI*2);ctx.fill();
   }
 }
+function getStageBodyBox(landmarks,sourceW,sourceH,fit){
+  if(!landmarks||!sourceW||!sourceH)return null;
+  const w=stage.clientWidth,h=stage.clientHeight;
+  const scale=fit==='cover'?Math.max(w/sourceW,h/sourceH):Math.min(w/sourceW,h/sourceH);
+  const offsetX=(w-sourceW*scale)/2,offsetY=(h-sourceH*scale)/2;
+  const xs=[],ys=[];
+  // Use torso, arms and legs; exclude face points to reduce sensitivity to head turns.
+  for(let i=11;i<=32;i++){
+    const p=landmarks[i];
+    if(!p||(p.visibility??1)<0.4)continue;
+    const x=(offsetX+p.x*sourceW*scale)/w;
+    const y=(offsetY+p.y*sourceH*scale)/h;
+    if(Number.isFinite(x)&&Number.isFinite(y)){xs.push(x);ys.push(y);}
+  }
+  if(xs.length<6)return null;
+  const minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys);
+  const width=maxX-minX,height=maxY-minY;
+  if(width<0.025||height<0.05)return null;
+  return {cx:(minX+maxX)/2,cy:(minY+maxY)/2,width,height};
+}
+function updateGuide(force=false){
+  const now=performance.now();
+  if(!force&&now-lastGuideAt<300)return;
+  lastGuideAt=now;
+  const message=$('guideMessage'),detail=$('guideDetail'),scoreEl=$('matchScore'),bar=$('matchBar');
+  if(!referenceLandmarks){
+    message.textContent='先上传一张清晰的人物参考照片';
+    detail.textContent='尽量选择人物全身可见、没有被遮挡的照片。';
+    scoreEl.textContent='--';bar.style.width='0%';return;
+  }
+  if(!stream||!liveLandmarks||!video.videoWidth){
+    message.textContent='让人物进入摄像头画面';
+    detail.textContent='请尽量让人物全身进入取景框，并保持光线充足。';
+    scoreEl.textContent='--';bar.style.width='0%';return;
+  }
+  const target=getStageBodyBox(referenceLandmarks,referenceSize.width,referenceSize.height,'contain');
+  const current=getStageBodyBox(liveLandmarks,video.videoWidth,video.videoHeight,'cover');
+  if(!target||!current){
+    message.textContent='请调整站位，让人体关键点更清晰';
+    detail.textContent='尽量避免遮挡，并确保头部、躯干和腿部可见。';
+    scoreEl.textContent='--';bar.style.width='0%';return;
+  }
+  const dx=current.cx-target.cx,dy=current.cy-target.cy;
+  const sizeRatio=current.height/target.height;
+  const positionError=Math.hypot(dx,dy);
+  const sizeError=Math.abs(Math.log(Math.max(0.01,sizeRatio)));
+  const rawScore=Math.max(0,Math.min(100,Math.round(100-positionError*180-sizeError*95)));
+  smoothedScore=smoothedScore===null?rawScore:smoothedScore*0.72+rawScore*0.28;
+  const score=Math.round(smoothedScore);
+  scoreEl.textContent=score+'%';
+  bar.style.width=score+'%';
+  const tips=[];
+  if(dx< -0.045)tips.push('手机向左平移');
+  else if(dx>0.045)tips.push('手机向右平移');
+  if(dy< -0.055)tips.push('镜头稍微向上抬');
+  else if(dy>0.055)tips.push('镜头稍微向下压');
+  if(sizeRatio<0.88)tips.push('靠近人物');
+  else if(sizeRatio>1.12)tips.push('稍微后退');
+  if(tips.length){
+    message.textContent=tips[0];
+    detail.textContent=tips.slice(1).join(' · ')||'慢慢调整，观察匹配分数变化。';
+  }else{
+    message.textContent=score>=88?'构图接近参考照片，可以准备拍摄':'构图基本对齐，保持稳定';
+    detail.textContent='人物位置和画面占比已接近目标。分数是辅助指标，不代表照片质量。';
+  }
+}
 function redrawReference(){
   if(referenceLandmarks&&referenceSize){
     drawPose($('referencePose'),referenceLandmarks,referenceSize.width,referenceSize.height,'contain','#ffc46b');
   }else clearCanvas($('referencePose'));
+  updateGuide(true);
 }
 function redrawLive(){
   if(liveLandmarks&&video.videoWidth){
     drawPose($('livePose'),liveLandmarks,video.videoWidth,video.videoHeight,'cover','#62e6d2');
   }else clearCanvas($('livePose'));
+  updateGuide();
 }
 $('file').addEventListener('change',e=>{
   const f=e.target.files[0];if(!f)return;
@@ -234,9 +316,10 @@ $('file').addEventListener('change',e=>{
 });
 $('opacity').oninput=e=>{ref.style.opacity=e.target.value/100;$('percent').textContent=e.target.value+'%';};
 function stopPoseLoop(){
-  poseLoopActive=false;liveLandmarks=null;lastLiveDetected=null;
+  poseLoopActive=false;liveLandmarks=null;lastLiveDetected=null;smoothedScore=null;
   clearCanvas($('livePose'));
   $('livePoseStatus').textContent='Waiting for camera';
+  updateGuide(true);
 }
 function stop(){
   stopPoseLoop();
